@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Build output (the .exe goes in GitHub Releases, not in the repo)
+build/
+dist/
+*.spec
+
+# Results created by the app
+results_*/
+annotated_video.mp4
+
+# Model weights (downloaded automatically)
+*.pt
+
+# Videos (too big for git - keep your own test videos locally)
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

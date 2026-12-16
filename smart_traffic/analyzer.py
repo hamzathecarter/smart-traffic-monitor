@@ -1,0 +1,563 @@
+"""Vehicle tracking engine: detection, tracking, direction, speed, alerts,
+traffic-study statistics and edge->cloud messages.
+
+    an = TrafficAnalyzer("traffic.mp4", Settings(), warn=print)
+    for update in an.run():      # one update per processed frame
+        ...
+    results = an.finish()        # writes CSV, JSON, charts, heatmap, HTML report
+
+Frame errors never stop the analysis: the frame is skipped and `warn()` is called.
+"""
+
+import logging
+import os
+import statistics
+import tempfile
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+from .cloud import CloudSync
+from .config import (ALERT_COLOR, CLASS_COLORS, LINE_COLOR, REAL_LENGTH_M, REAL_WIDTH_M,
+                     Settings, documents_dir, model_path)
+from .sources import FrameSource, describe_source, is_live, normalise
+
+
+class VideoError(Exception):
+    pass
+
+
+# ----------------------------------------------------------------------------
+class Track:
+    """Everything learned about one vehicle while it is on screen."""
+
+    def __init__(self, track_id, vtype):
+        self.id = track_id
+        self.type_votes = defaultdict(int)
+        self.type_votes[vtype] += 1
+        self.history = deque()               # (t, x, y, metres_per_px)
+        self.first_pos = self.last_pos = None
+        self.first_t = self.last_t = None
+        self.speeds = []
+        self.current_speed = None
+        self.crossed = None                  # "Forward" / "Backward"
+        self.alerts = set()
+
+    @property
+    def vtype(self):
+        return max(self.type_votes, key=self.type_votes.get)
+
+    @property
+    def duration(self):
+        return 0.0 if self.first_t is None else self.last_t - self.first_t
+
+    def update(self, t, x, y, m_per_px, vtype, s: Settings):
+        self.type_votes[vtype] += 1
+        if self.first_pos is None:
+            self.first_pos, self.first_t = (x, y), t
+        if self.history:          # big jump = tracker swapped IDs -> restart window
+            tp, xp, yp, sp = self.history[-1]
+            if ((x - xp) ** 2 + (y - yp) ** 2) ** 0.5 * sp > 1.5 + 40 / 3.6 * (t - tp):
+                self.history.clear()
+        self.last_pos, self.last_t = (x, y), t
+        self.history.append((t, x, y, m_per_px))
+        while self.history and t - self.history[0][0] > s.speed_window_sec:
+            self.history.popleft()
+        if len(self.history) >= 3:
+            t0, x0, y0, s0 = self.history[0]
+            dt = t - t0
+            if dt > 0:
+                dist = ((x - x0) ** 2 + (y - y0) ** 2) ** 0.5
+                kmh = dist * (s0 + m_per_px) / 2 / dt * 3.6 * s.speed_calibration
+                if kmh <= s.max_reasonable_kmh:
+                    self.current_speed = kmh
+                    self.speeds.append(kmh)
+
+    def recent_speed(self, n=15):
+        return statistics.median(self.speeds[-n:]) if self.speeds else 0.0
+
+    def avg_speed(self):
+        return statistics.median(self.speeds) if self.speeds else 0.0
+
+    def top_speed(self):
+        if not self.speeds:
+            return 0.0
+        s = sorted(self.speeds)
+        return s[int(0.9 * (len(s) - 1))]
+
+    def direction(self, s: Settings, frame_size):
+        if self.first_pos is None:
+            return "Unknown"
+        horizontal = s.orientation == "Horizontal"
+        axis = 1 if horizontal else 0
+        delta = self.last_pos[axis] - self.first_pos[axis]
+        span = frame_size[1] if horizontal else frame_size[0]
+        if self.avg_speed() < s.stopped_kmh or abs(delta) < s.min_move_frac * span:
+            return "Stopped"
+        if horizontal:
+            return "Forward" if delta < 0 else "Backward"     # up = away from camera
+        return "Forward" if delta > 0 else "Backward"         # right = forward
+
+
+@dataclass
+class FrameUpdate:
+    frame: np.ndarray
+    index: int
+    total: int          # 0 for live sources
+    stats: dict
+    events: list        # new log events since the previous update
+
+
+@dataclass
+class Results:
+    output_dir: str
+    summary: dict
+    files: dict
+
+
+class _LogForwarder(logging.Handler):
+    """Turns ultralytics warnings (e.g. 'NMS time limit exceeded') into toasts."""
+
+    def __init__(self, warn):
+        super().__init__(level=logging.WARNING)
+        self.warn = warn
+
+    def emit(self, record):
+        try:
+            msg = record.getMessage().replace("WARNING", "").strip(" ⚠️:")
+            self.warn(msg[:160])
+        except Exception:
+            pass
+
+
+# ----------------------------------------------------------------------------
+class TrafficAnalyzer:
+    def __init__(self, source, settings: Settings | None = None, output_dir=None,
+                 warn=None, model=None):
+        self.source = normalise(source)
+        self.live = is_live(self.source)
+        self.name = describe_source(self.source)
+        self.s = settings or Settings()
+        self.warn = warn or (lambda msg: None)
+        self._model = model
+        self._stop = False
+        self.output_dir = output_dir or default_output_dir(self.source, self.s.output_dir)
+
+        if not self.live:                       # read basic info without starting
+            cap = cv2.VideoCapture(self.source)
+            if not cap.isOpened():
+                raise VideoError(f"Could not open video file {os.path.basename(str(self.source))}")
+            self.fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+            self.w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            self.h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            self.frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            cap.release()
+        else:
+            self.fps, self.w, self.h, self.frame_count = 25.0, 0, 0, 0
+
+        self.tracks = {}
+        self.crossings = []           # (time_s, vehicle_id, type, direction)
+        self.timeline = []
+        self.alert_log = []
+        self.heat = None
+        self.background = None
+        self.processed = 0
+        self.skipped = 0
+        self.t_media = 0.0            # seconds of video analysed
+        self.elapsed = 0.0
+        self.device_name = "CPU"
+        self._events = []
+        self.cloud = None
+
+    # -- public ---------------------------------------------------------------
+    def stop(self):
+        self._stop = True
+
+    @property
+    def total_to_process(self):
+        if self.live:
+            return 0
+        n = self.frame_count
+        if self.s.max_frames:
+            n = min(n, self.s.max_frames)
+        return n
+
+    def run(self):
+        """Generator yielding a FrameUpdate per processed frame."""
+        os.makedirs(self.output_dir, exist_ok=True)
+        forwarder = _LogForwarder(self.warn)
+        ul_logger = logging.getLogger("ultralytics")
+        ul_logger.addHandler(forwarder)
+        model, device, half = self._load_model()
+
+        try:
+            src = FrameSource(self.source, warn=self.warn)
+        except Exception as e:
+            ul_logger.removeHandler(forwarder)
+            raise VideoError(str(e))
+        self.w, self.h, self.fps = src.width, src.height, src.fps
+        self.heat = np.zeros((self.h // 8 + 1, self.w // 8 + 1), np.float32)
+        self.cloud = CloudSync(self.output_dir, self.s.camera_name, self.s.cloud_url, self.warn)
+
+        stride = 1 if self.live else max(1, int(self.s.frame_stride))
+        tracker_cfg = self._tracker_config(stride)
+        horizontal = self.s.orientation == "Horizontal"
+        line = int((self.h if horizontal else self.w) * self.s.line_position)
+        class_ids = list(self.s.classes) or list(range(80))
+
+        track_args = dict(persist=True, classes=class_ids, conf=self.s.confidence,
+                          imgsz=int(self.s.image_size), tracker=tracker_cfg, device=device,
+                          verbose=False)
+        if half:
+            track_args["half"] = True
+
+        writer = None
+        if self.s.save_video:
+            out_fps = self.fps / stride if not self.live else min(self.fps, 15.0)
+            writer = cv2.VideoWriter(os.path.join(self.output_dir, "annotated_video.mp4"),
+                                     cv2.VideoWriter_fourcc(*"mp4v"), out_fps, (self.w, self.h))
+
+        total = self.total_to_process
+        idx, consecutive_errors = 0, 0
+        t_start = time.perf_counter()
+        last_sync, last_crossings, last_alerts = 0.0, 0, 0
+        try:
+            while not self._stop:
+                if self.s.max_frames and idx >= self.s.max_frames:
+                    break
+                ok, frame = src.read()
+                if not ok or frame is None:
+                    if self.live:
+                        self.warn("No picture from camera/stream - stopping.")
+                    break
+                t = (time.perf_counter() - t_start) if self.live else idx / self.fps
+                if self.background is None:
+                    self.background = frame.copy()
+
+                try:
+                    results = model.track(frame, **track_args)
+                    boxes = results[0].boxes
+                    consecutive_errors = 0
+                except Exception as e:
+                    self.skipped += 1
+                    consecutive_errors += 1
+                    self.warn(f"Frame {idx} skipped: {str(e)[:120]}")
+                    if consecutive_errors >= 50:
+                        self.warn("Too many errors in a row - finishing with results so far.")
+                        break
+                    boxes = None
+
+                now = self._update_tracks(boxes, t, line, horizontal)
+                self.timeline.append((t, len(now)))
+                try:
+                    self._draw(frame, now, line, horizontal, t)
+                except Exception:
+                    pass
+                if writer is not None:
+                    writer.write(frame)
+
+                # edge -> cloud messages
+                if t - last_sync >= self.s.sync_interval_sec:
+                    self._publish_summary(t, last_crossings)
+                    last_sync, last_crossings = t, len(self.crossings)
+                while last_alerts < len(self.alert_log):
+                    self.cloud.publish("alert", {"event": self.alert_log[last_alerts]})
+                    last_alerts += 1
+
+                self.processed += 1
+                self.t_media = t
+                self.elapsed = time.perf_counter() - t_start
+                events, self._events = self._events, []
+                yield FrameUpdate(frame, idx, total, self.live_stats(len(now)), events)
+
+                idx += stride
+                if stride > 1:
+                    src.skip(stride - 1)
+        finally:
+            src.release()
+            if writer is not None:
+                writer.release()
+            ul_logger.removeHandler(forwarder)
+            try:
+                self._publish_summary(self.t_media, last_crossings, final=True)
+                self.cloud.close()
+            except Exception:
+                pass
+
+    def finish(self):
+        from . import reporting
+        summary = self.summary()
+        files = reporting.save_all(self, summary)
+        return Results(self.output_dir, summary, files)
+
+    # -- statistics -----------------------------------------------------------
+    def vehicles(self):
+        return [tr for tr in self.tracks.values() if tr.duration >= self.s.min_track_sec]
+
+    def _dir(self, tr):
+        return tr.direction(self.s, (self.w, self.h))
+
+    def live_stats(self, on_screen=0):
+        vehicles = self.vehicles()
+        moving = [v.avg_speed() for v in vehicles if self._dir(v) in ("Forward", "Backward")]
+        fwd = sum(1 for c in self.crossings if c[3] == "Forward")
+        bwd = len(self.crossings) - fwd
+        dur_h = max(self.t_media, 1e-6) / 3600
+        return {
+            "time_s": self.t_media,
+            "on_screen": on_screen,
+            "tracked": len(vehicles),
+            "forward": fwd,
+            "backward": bwd,
+            "flow_vph": len(self.crossings) / dur_h if self.t_media > 5 else 0.0,
+            "avg_speed": statistics.mean(moving) if moving else 0.0,
+            "alerts": len(self.alert_log),
+            "proc_fps": self.processed / self.elapsed if self.elapsed else 0.0,
+            "skipped": self.skipped,
+            "device": self.device_name,
+            "cloud_msgs": self.cloud.sent if self.cloud else 0,
+        }
+
+    def summary(self):
+        from .traffic_study import traffic_study
+        vehicles = self.vehicles()
+        duration = self.t_media
+        by_type = {}
+        for v in vehicles:
+            d = by_type.setdefault(v.vtype, {"total": 0, "Forward": 0, "Backward": 0,
+                                             "Stopped": 0, "_sp": []})
+            direction = self._dir(v)
+            d["total"] += 1
+            d[direction] = d.get(direction, 0) + 1
+            if direction in ("Forward", "Backward"):
+                d["_sp"].append(v.avg_speed())
+        for d in by_type.values():
+            sp = d.pop("_sp")
+            d["avg_speed_kmh"] = round(statistics.mean(sp), 1) if sp else 0.0
+            d["max_speed_kmh"] = round(max(sp), 1) if sp else 0.0
+        by_type = dict(sorted(by_type.items(), key=lambda kv: -kv[1]["total"]))
+        moving = [v.avg_speed() for v in vehicles if self._dir(v) in ("Forward", "Backward")]
+        by_dir = defaultdict(int)
+        for d in by_type.values():
+            for k in ("Forward", "Backward", "Stopped"):
+                by_dir[k] += d.get(k, 0)
+        cross = {"Forward": defaultdict(int), "Backward": defaultdict(int)}
+        for _, _, vt, dr in self.crossings:
+            cross[dr][vt] += 1
+        return {
+            "source": self.name,
+            "live": self.live,
+            "road_name": self.s.road_name,
+            "created": time.strftime("%Y-%m-%d %H:%M"),
+            "video_duration_s": round(duration, 1),
+            "frames_processed": self.processed,
+            "frames_skipped": self.skipped,
+            "total_vehicles": len(vehicles),
+            "vehicles_per_minute": round(len(vehicles) / duration * 60, 1) if duration else 0.0,
+            "avg_speed_all_kmh": round(statistics.mean(moving), 1) if moving else 0.0,
+            "by_direction": dict(by_dir),
+            "by_type": by_type,
+            "line_crossings": {k: dict(v) for k, v in cross.items()},
+            "alerts": {
+                "overspeed": sum(1 for a in self.alert_log if a["alert"] == "OVERSPEED"),
+                "wrong_way": sum(1 for a in self.alert_log if a["alert"] == "WRONG WAY"),
+            },
+            "traffic_study": traffic_study(self, vehicles, duration),
+            "edge_cloud": {"messages": self.cloud.sent if self.cloud else 0,
+                           "bytes": self.cloud.bytes if self.cloud else 0,
+                           "cloud_url_set": bool(self.s.cloud_url)},
+            "settings": {"speed_limit_kmh": self.s.speed_limit_kmh,
+                         "wrong_way_direction": self.s.wrong_way,
+                         "orientation": self.s.orientation,
+                         "model": self.s.model_size, "device": self.device_name,
+                         "lanes": self.s.lanes, "lane_capacity": self.s.lane_capacity},
+        }
+
+    # -- internals ------------------------------------------------------------
+    def _load_model(self):
+        from ultralytics import YOLO
+        device, half = "cpu", False
+        if self.s.device != "CPU":
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    device, half = 0, True
+                    self.device_name = "GPU"
+                elif self.s.device == "GPU":
+                    self.warn("No compatible GPU found - using CPU.")
+            except Exception:
+                pass
+        if self._model is not None:
+            return self._model, device, half
+        try:
+            return YOLO(model_path(self.s.model_size)), device, half
+        except Exception as e:
+            if self.s.model_size != "Fast":
+                self.warn(f"Could not load the {self.s.model_size} model ({e}). "
+                          "Using Fast model instead.")
+                return YOLO(model_path("Fast")), device, half
+            raise
+
+    def _tracker_config(self, stride):
+        fps = self.fps / stride
+        cfg = (
+            "tracker_type: bytetrack\n"
+            "track_high_thresh: 0.25\n"
+            "track_low_thresh: 0.1\n"
+            "new_track_thresh: 0.4\n"
+            f"track_buffer: {max(30, int(self.s.track_memory_sec * fps))}\n"
+            "match_thresh: 0.8\n"
+            "fuse_score: True\n"
+        )
+        path = os.path.join(tempfile.gettempdir(), f"stm_bytetrack_{os.getpid()}.yaml")
+        with open(path, "w") as f:
+            f.write(cfg)
+        return path
+
+    def _update_tracks(self, boxes, t, line, horizontal):
+        now = []
+        if boxes is None or boxes.id is None:
+            return now
+        sizes = REAL_WIDTH_M if horizontal else REAL_LENGTH_M
+        for xyxy, cls_id, tid in zip(boxes.xyxy.tolist(), boxes.cls.tolist(),
+                                     boxes.id.tolist()):
+            vtype = self.s.classes.get(int(cls_id))
+            if vtype is None:
+                continue
+            x1, y1, x2, y2 = map(int, xyxy)
+            if (x2 - x1) < self.s.min_box_frac * self.w:
+                continue
+            cx, cy = (x1 + x2) / 2.0, float(y2)              # bottom-centre = road contact
+            m_per_px = sizes.get(vtype, 1.8) / max(x2 - x1, 1)
+            tid = int(tid)
+            tr = self.tracks.get(tid)
+            if tr is None:
+                tr = self.tracks[tid] = Track(tid, vtype)
+            prev = tr.last_pos
+            tr.update(t, cx, cy, m_per_px, vtype, self.s)
+
+            if tr.current_speed is not None and tr.current_speed > self.s.stopped_kmh:
+                hy = min(int(cy) // 8, self.heat.shape[0] - 1)
+                hx = min(int(cx) // 8, self.heat.shape[1] - 1)
+                self.heat[hy, hx] += 1
+
+            if prev is not None and tr.crossed is None:
+                p, c = (prev[1], cy) if horizontal else (prev[0], cx)
+                crossed = None
+                if p >= line > c:
+                    crossed = "Forward" if horizontal else "Backward"
+                elif p < line <= c:
+                    crossed = "Backward" if horizontal else "Forward"
+                if crossed:
+                    tr.crossed = crossed
+                    self.crossings.append((round(t, 2), tr.id, tr.vtype, crossed))
+                    self._events.append(("cross", t, f"#{tr.id} {tr.vtype} crossed "
+                                                     f"{crossed.lower()}"))
+            self._check_alerts(tr, t)
+            now.append((tr, (x1, y1, x2, y2)))
+        return now
+
+    def _check_alerts(self, tr, t):
+        if tr.duration < self.s.min_track_sec:
+            return
+        speed = tr.recent_speed()
+        if "OVERSPEED" not in tr.alerts and self.s.speed_limit_kmh > 0 \
+                and speed > self.s.speed_limit_kmh and len(tr.speeds) >= 10:
+            tr.alerts.add("OVERSPEED")
+            self._log_alert(tr, t, "OVERSPEED", speed)
+        if "WRONG WAY" not in tr.alerts and self.s.wrong_way in ("Forward", "Backward") \
+                and self._dir(tr) == self.s.wrong_way and tr.duration >= 1.0:
+            tr.alerts.add("WRONG WAY")
+            self._log_alert(tr, t, "WRONG WAY", speed)
+
+    def _log_alert(self, tr, t, kind, speed):
+        a = {"time_s": round(t, 2), "vehicle_id": tr.id, "type": tr.vtype, "alert": kind,
+             "speed_kmh": round(speed, 1), "direction": self._dir(tr)}
+        self.alert_log.append(a)
+        self._events.append(("alert", t, f"{kind.title()}: #{tr.id} {tr.vtype} "
+                                         f"{speed:.0f} km/h"))
+
+    def _publish_summary(self, t, since_index, final=False):
+        if not self.cloud:
+            return
+        new = self.crossings[since_index:]
+        counts = defaultdict(lambda: {"Forward": 0, "Backward": 0})
+        for _, _, vt, dr in new:
+            counts[vt][dr] += 1
+        moving = [v.avg_speed() for v in self.vehicles()
+                  if self._dir(v) in ("Forward", "Backward")]
+        self.cloud.publish("final_summary" if final else "summary", {
+            "video_time_s": round(t, 1),
+            "new_crossings": dict(counts),
+            "total_crossings": len(self.crossings),
+            "avg_speed_kmh": round(statistics.mean(moving), 1) if moving else 0.0,
+            "alerts_total": len(self.alert_log),
+        })
+
+    def _draw(self, frame, now, line, horizontal, t):
+        k = max(self.w, self.h) / 1920.0
+        fs, th = 0.62 * k + 0.12, max(1, int(round(2 * k)))
+        lw = max(2, int(3 * k))
+        if horizontal:
+            cv2.line(frame, (0, line), (self.w, line), LINE_COLOR, lw)
+        else:
+            cv2.line(frame, (line, 0), (line, self.h), LINE_COLOR, lw)
+
+        for tr, (x1, y1, x2, y2) in now:
+            alert = bool(tr.alerts)
+            color = ALERT_COLOR if alert else CLASS_COLORS.get(tr.vtype, (255, 255, 255))
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, lw)
+            speed = f" {tr.current_speed:.0f}km/h" if tr.current_speed is not None else ""
+            arrow = {"Forward": " FWD", "Backward": " BWD"}.get(self._dir(tr), "")
+            label = f"{tr.vtype} #{tr.id}{speed}{arrow}"
+            if alert:
+                label += "  " + " + ".join(sorted(tr.alerts))
+            (tw, tht), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, fs, th)
+            pad = int(6 * k) + 2
+            cv2.rectangle(frame, (x1, max(0, y1 - tht - 2 * pad)), (x1 + tw + 2 * pad, y1),
+                          color, -1)
+            cv2.putText(frame, label, (x1 + pad, y1 - pad), cv2.FONT_HERSHEY_SIMPLEX, fs,
+                        (255, 255, 255) if alert else (15, 15, 15), th, cv2.LINE_AA)
+
+        fwd = sum(1 for c in self.crossings if c[3] == "Forward")
+        bwd = len(self.crossings) - fwd
+        head = f"{self.name}   {_clock(t)}   FWD {fwd}   BWD {bwd}"
+        if self.alert_log:
+            head += f"   ALERTS {len(self.alert_log)}"
+        hfs = 0.7 * k + 0.15
+        (tw, tht), _ = cv2.getTextSize(head, cv2.FONT_HERSHEY_SIMPLEX, hfs, th)
+        pad = int(12 * k) + 4
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (0, 0), (tw + 2 * pad, tht + 2 * pad), (20, 20, 20), -1)
+        cv2.addWeighted(overlay, 0.65, frame, 0.35, 0, frame)
+        cv2.putText(frame, head, (pad, tht + pad), cv2.FONT_HERSHEY_SIMPLEX, hfs,
+                    (255, 255, 255), th, cv2.LINE_AA)
+
+
+def _clock(t):
+    m, s = divmod(int(t), 60)
+    h, m = divmod(m, 60)
+    return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def default_output_dir(source, preferred=""):
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    if is_live(normalise(source)):
+        folder = preferred or documents_dir()
+        base = "camera" if str(source).isdigit() else "stream"
+    else:
+        folder = preferred or os.path.dirname(os.path.abspath(str(source)))
+        base = os.path.splitext(os.path.basename(str(source)))[0]
+    return os.path.join(folder, f"results_{base}_{stamp}")
+
+
+def first_frame(source):
+    cap = cv2.VideoCapture(normalise(source))
+    ok, frame = cap.read()
+    cap.release()
+    if not ok:
+        raise VideoError(f"Could not read video {describe_source(source)}")
+    return frame

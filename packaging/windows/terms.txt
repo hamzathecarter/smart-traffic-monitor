@@ -1,0 +1,66 @@
+SMART TRAFFIC MONITOR - TERMS OF USE
+Version 0.3.0 (beta)
+Copyright (c) 2026 Muhammad Hamza (hamzathecarter). All rights reserved.
+
+Please read these terms. By clicking "I agree" you accept them.
+If you do not agree, click Cancel and do not install the app.
+
+
+1. BETA SOFTWARE
+Smart Traffic Monitor is still in development. It may contain errors and
+features may change. It is provided "AS IS", without any warranty of any
+kind, express or implied, including fitness for a particular purpose.
+
+
+2. RESULTS ARE ESTIMATES
+Vehicle counts, speeds, flow, Level of Service and other results are
+estimates made by computer vision. They are not certified measurements.
+Do not use them as the only evidence for fines, legal action, accident
+investigation or safety-critical decisions.
+
+
+3. PRIVACY AND THE LAW
+- You are responsible for following the laws of your country about
+  recording, storing and analysing video of public places and people.
+- Video is processed on your own computer. The app does not upload video.
+- The Feedback page sends only what you type to the developer by email.
+- Cloud sync sends small text (JSON) messages only if you enter a server
+  address in Settings.
+
+
+4. NAME, LOGO AND AUTHORSHIP
+"Smart Traffic Monitor", its logo and design are by Muhammad Hamza
+(hamzathecarter). All rights to the name and logo are reserved. Do not
+rebrand the app or present it as your own work. Keep the author credit
+when you share it.
+
+
+5. COMMERCIAL USE
+If you want to use Smart Traffic Monitor for a business, a paid service or
+any commercial purpose, please contact the developer first:
+hamzathecarter@gmail.com - for permission, support and custom versions.
+
+
+6. OPEN-SOURCE LICENSE
+The source code is published at github.com/hamzathecarter/smart-traffic-monitor
+under the GNU Affero General Public License v3.0 (AGPL-3.0), because the app
+uses the Ultralytics YOLOv8 library, which is licensed under AGPL-3.0.
+The full license text is installed as LICENSE.txt. Where these terms and the
+AGPL-3.0 differ, the AGPL-3.0 applies to the source code.
+
+This app also includes: Python (PSF License), PyTorch (BSD), OpenCV
+(Apache 2.0), NumPy (BSD), Matplotlib (PSF-based), Pillow (HPND),
+CustomTkinter (MIT), Polars (MIT) and Microsoft Visual C++ Runtime
+libraries (Microsoft redistributable license).
+
+
+7. LIMITATION OF LIABILITY
+To the maximum extent allowed by law, the developer is not liable for any
+damage, loss of data or other harm resulting from the use of this software.
+
+
+8. CONTACT
+Muhammad Hamza - Civil Engineering, NUST Balochistan Campus
+Email:     hamzathecarter@gmail.com
+GitHub:    github.com/hamzathecarter
+LinkedIn:  linkedin.com/in/muhammad-hamza-5b5794400

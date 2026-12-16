@@ -1,0 +1,164 @@
+"""Settings shared by the desktop app and the command-line tool."""
+
+import json
+import os
+import sys
+from dataclasses import asdict, dataclass, field, fields
+
+# COCO class IDs that YOLOv8 detects -> our vehicle names
+VEHICLE_CLASSES = {
+    1: "bicycle",
+    2: "car",
+    3: "motorcycle",
+    5: "bus",
+    7: "truck",
+}
+
+# Typical real-world size of each vehicle in metres.
+# Camera looking ALONG the road (traffic moves up/down): box width ~ vehicle width.
+# Camera looking ACROSS the road (traffic moves left/right): box width ~ vehicle length.
+REAL_WIDTH_M = {"bicycle": 0.6, "car": 1.8, "motorcycle": 0.8, "bus": 2.5, "truck": 2.4}
+REAL_LENGTH_M = {"bicycle": 1.7, "car": 4.5, "motorcycle": 2.0, "bus": 11.0, "truck": 8.0}
+
+# Passenger Car Unit factors (typical values for mixed urban traffic in South Asia)
+DEFAULT_PCU = {"car": 1.0, "motorcycle": 0.5, "bicycle": 0.5, "bus": 3.0, "truck": 3.0}
+
+# BGR colours used when drawing each vehicle type
+CLASS_COLORS = {
+    "bicycle": (230, 200, 60),
+    "car": (90, 210, 120),
+    "motorcycle": (40, 170, 255),
+    "bus": (230, 110, 230),
+    "truck": (90, 120, 250),
+}
+ALERT_COLOR = (60, 60, 240)
+LINE_COLOR = (1, 179, 245)          # amber (BGR)
+
+MODEL_SIZES = {"Fast": "yolov8n.pt", "Balanced": "yolov8s.pt", "Accurate": "yolov8m.pt"}
+
+
+@dataclass
+class Settings:
+    """All tunable options. The GUI edits and saves an instance of this."""
+
+    # detection
+    model_size: str = "Fast"            # Fast / Balanced / Accurate
+    confidence: float = 0.10            # ByteTrack works best with low-confidence input
+    image_size: int = 640               # 480 = faster, 960 = better for small vehicles
+    device: str = "Auto"                # Auto / CPU / GPU
+    classes: dict = field(default_factory=lambda: dict(VEHICLE_CLASSES))
+
+    # counting & alerts
+    orientation: str = "Horizontal"     # Horizontal line (traffic moves up/down) or Vertical
+    line_position: float = 0.55         # fraction of frame height (or width)
+    speed_limit_kmh: float = 60.0       # 0 = off
+    wrong_way: str = "Off"              # Off / Forward / Backward
+    speed_calibration: float = 1.0
+
+    # traffic study (civil engineering)
+    road_name: str = ""
+    lanes: int = 4                      # total lanes on the counted section
+    lane_capacity: int = 1200           # PCU per hour per lane
+    pcu: dict = field(default_factory=lambda: dict(DEFAULT_PCU))
+
+    # edge -> cloud sync (preview)
+    camera_name: str = "Camera 1"
+    cloud_url: str = ""                 # POST JSON here ("" = only save locally)
+    sync_interval_sec: float = 10.0     # send a summary every N seconds
+
+    # updates
+    auto_update_check: bool = True      # look for a newer version on GitHub at start
+
+    # performance & output
+    frame_stride: int = 1               # process every Nth frame of a video file
+    max_frames: int | None = None
+    save_video: bool = True
+    open_when_done: bool = False
+    output_dir: str = ""                # "" = next to the video
+
+    # advanced
+    min_track_sec: float = 0.7
+    min_box_frac: float = 0.04
+    track_memory_sec: float = 2.0
+    speed_window_sec: float = 0.5
+    stopped_kmh: float = 3.0
+    min_move_frac: float = 0.013
+    max_reasonable_kmh: float = 160.0
+
+    # -- persistence --------------------------------------------------------
+    def to_json(self):
+        d = asdict(self)
+        d["classes"] = {str(k): v for k, v in self.classes.items()}
+        return d
+
+    @classmethod
+    def from_json(cls, d):
+        s = cls()
+        names = {f.name for f in fields(cls)}
+        for k, v in (d or {}).items():
+            if k in names:
+                setattr(s, k, v)
+        if isinstance(s.classes, dict):
+            s.classes = {int(k): v for k, v in s.classes.items()}
+        s.pcu = {**DEFAULT_PCU, **(s.pcu or {})}
+        return s
+
+
+def app_data_dir():
+    if sys.platform.startswith("win"):
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    elif sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    path = os.path.join(base, "SmartTrafficMonitor")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def documents_dir():
+    docs = os.path.join(os.path.expanduser("~"), "Documents")
+    path = os.path.join(docs if os.path.isdir(docs) else os.path.expanduser("~"),
+                        "SmartTrafficMonitor")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def load_json(name, default=None):
+    try:
+        with open(os.path.join(app_data_dir(), name), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(name, data):
+    try:
+        with open(os.path.join(app_data_dir(), name), "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except Exception:
+        pass
+
+
+def resource_path(name):
+    """Find a bundled file both when running from source and from the .exe."""
+    candidates = []
+    if getattr(sys, "frozen", False):
+        candidates.append(os.path.join(getattr(sys, "_MEIPASS", ""), name))
+        candidates.append(os.path.join(os.path.dirname(sys.executable), name))
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.join(os.path.dirname(here), name))
+    candidates.append(os.path.join(os.getcwd(), name))
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return name
+
+
+def model_path(size="Fast"):
+    name = MODEL_SIZES.get(size, "yolov8n.pt")
+    found = resource_path(name)
+    if os.path.exists(found):
+        return found
+    # not bundled: ultralytics downloads it into the app data folder
+    return os.path.join(app_data_dir(), name) if os.path.isdir(app_data_dir()) else name

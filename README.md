@@ -8,7 +8,7 @@
 No clipboards. No tally counters. No standing in the sun for three hours.
 
 ![Status](https://img.shields.io/badge/status-beta%20·%20in%20development-f5b301)
-![Version](https://img.shields.io/badge/version-0.4.0-f5b301)
+![Version](https://img.shields.io/badge/version-0.4.1-f5b301)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/Windows-desktop%20app-0078D6)
 ![AI](https://img.shields.io/badge/AI-YOLOv8%20%2B%20ByteTrack-38c487)
@@ -43,6 +43,7 @@ It can run the AI on your own PC (**Edge**), send the video to a server (**Cloud
 | ⇄ **Edge vs Cloud test** | Same video, both ways, real numbers: delay, data used, frames lost. *(new)* |
 | 💸 **City cost calculator** | Monthly and 3-year cost for 100 cameras, in **USD or PKR**. *(new)* |
 | 🎬 **Result video player** | Watch the processed video inside the app. No folder digging. *(new)* |
+| 🚀 **Intel acceleration** | Runs on Intel GPU / NPU / CPU through OpenVINO. Way faster, zero setup. *(new in 0.4.1)* |
 | 📹 **Any source** | Video files, webcams, live CCTV / RTSP streams. |
 
 ### New in v0.4: the cloud stuff
@@ -122,7 +123,7 @@ The app checks GitHub when it starts. You can also go to **Settings → Updates 
 | **App is slow / laggy** | Settings → **Detail level 640**, and **Process every 2**. Your laptop is not a NASA computer. |
 | **Far-away cars not detected** | Settings → **Detail level 960 or 1280.** Slower, but it sees further. |
 | **"Could not open video file"** | Check the file actually plays in a normal player. Weird formats → convert to `.mp4`. |
-| **GPU not used** | Known. The installer ships the CPU version of the AI (the GPU one is 2.5 GB). GPU support is coming. |
+| **GPU not used** | Settings → **Processor** → **Test speed**. Intel GPUs/NPUs and CPUs run through **Intel OpenVINO** (since v0.4.1). NVIDIA support is coming. Old Intel drivers? Update them from Intel's site. |
 | **Cloud server won't start** | Port busy. Settings → **Built-in server port** → try `8790`. |
 | **"NMS time limit" message** | Harmless. Your PC was busy for a moment. Results are fine. Breathe. |
 | **Missing DLL / VC++ error** | The error window has a download link for the Microsoft Visual C++ runtime. Install it, restart. |
@@ -189,6 +190,7 @@ feedback_config.json  where in-app feedback goes
 | ✅ Done | Traffic study (PCU, V/C, Level of Service) and reports |
 | ✅ Done | Video files, webcams and CCTV streams |
 | ✅ Done | Cloud & hybrid processing, measured Edge vs Cloud test, cost calculator |
+| ✅ Done | Intel GPU / NPU acceleration (OpenVINO), ~2–4× faster |
 | 🔜 Next | NVIDIA GPU support |
 | 🔜 Next | People & animal detection (stray cattle on highways are real) |
 | 🔜 Next | Turning movement counts at junctions |

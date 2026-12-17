@@ -964,6 +964,7 @@ class SettingsPage(Page):
         self.upd_info = None
         self.upd_result = None
         self.after(500, self._upd_tick)
+        self.after(600, self._speed_tick)
 
         c = Card(sc, "Detection", "Choose speed vs accuracy for your computer.")
         c.pack(fill="x", padx=12, pady=8)
@@ -972,8 +973,20 @@ class SettingsPage(Page):
         self._seg(c, "image_size", "Detail level", ["480", "640", "960", "1280"],
                   "Higher finds small, far-away vehicles: 960 finds ~20% more than 640, 1280 "
                   "~30% more, but each step is about 2× slower. 640 for slow laptops.", cast=int)
-        self._seg(c, "device", "Processor", ["Auto", "CPU", "GPU"],
-                  "Auto uses an NVIDIA GPU when available.")
+        self._seg(c, "device", "Processor", ["Auto", "CPU", "Intel GPU", "Intel NPU", "NVIDIA"],
+                  "Auto picks the fastest chip (use 'Test speed' once). Intel chips run through "
+                  "Intel OpenVINO - much faster than plain CPU.")
+        r = Row(c, "Your hardware", "")
+        self.hw_lbl = ctk.CTkLabel(r.right, text="Detecting...", font=T.font(11),
+                                   text_color=T.SUB, wraplength=520, justify="right")
+        self.hw_lbl.pack(side="left", padx=(0, 10))
+        self.speed_btn = ghost_button(r.right, "Test speed", self.test_speed, width=100)
+        self.speed_btn.pack(side="left")
+        self.speed_box = ctk.CTkLabel(c, text="", font=T.font(11, mono=True), text_color=T.TEXT,
+                                      justify="left", anchor="w")
+        self.speed_box.pack(fill="x", padx=18)
+        self.speed_result = None
+        threading.Thread(target=self._detect_hw, daemon=True).start()
         self._slider(c, "confidence", "Detection confidence", 0.05, 0.8, 15,
                      lambda v: f"{v:.2f}", "Low values work best with tracking (default 0.10).")
         r = Row(c, "Vehicle types", "Untick types you don't want to track.")
@@ -1168,6 +1181,66 @@ class SettingsPage(Page):
         self.app.set_setting("output_dir", d)
         self.out_lbl.configure(text=self._short(d) or "Default")
 
+    # -- hardware --
+    def _detect_hw(self):
+        try:
+            from ..accel import hardware_summary, resolve
+            text = hardware_summary()
+            label = resolve(self.app.settings.device)[2]
+            self.speed_result = ("hw", f"{text}\nAuto uses: {label}")
+        except Exception as e:
+            self.speed_result = ("hw", f"Could not detect ({e})")
+
+    def test_speed(self):
+        page = self.app.pages["analyze"]
+        frame = page.preview if page.preview is not None else None
+        if page.busy:
+            self.app.toast("Wait for the analysis to finish first.", "info")
+            return
+        self.speed_btn.configure(state="disabled", text="Testing...")
+        s = self.app.settings
+
+        def work():
+            import numpy as np
+            from ..accel import speed_test
+            f = frame if frame is not None else np.full((1080, 1920, 3), 90, np.uint8)
+            try:
+                res = speed_test(f, imgsz=int(s.image_size), size=s.model_size,
+                                 progress=lambda m: setattr(self, "speed_result", ("prog", m)))
+                self.speed_result = ("done", res)
+            except Exception as e:
+                self.speed_result = ("err", str(e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _speed_tick(self):
+        r, self.speed_result = self.speed_result, None
+        if r:
+            if r[0] == "hw":
+                self.hw_lbl.configure(text=r[1])
+            elif r[0] == "prog":
+                self.speed_box.configure(text=r[1])
+            elif r[0] == "err":
+                self.speed_btn.configure(state="normal", text="Test speed")
+                self.speed_box.configure(text=f"Speed test failed: {r[1][:120]}")
+            else:
+                self.speed_btn.configure(state="normal", text="Test speed")
+                ok = [x for x in r[1] if x[1] is not None]
+                best = min((x for x in ok if x[0] != "CPU (plain)"), key=lambda x: x[1],
+                           default=None)
+                lines = []
+                for opt, ms, label in r[1]:
+                    if ms is None:
+                        lines.append(f"  {label}")
+                    else:
+                        star = "  ← fastest, Auto will use this" if best and opt == best[0] else ""
+                        lines.append(f"  {label:<34}{ms:7.0f} ms/frame  ({1000 / ms:5.1f} fps){star}")
+                self.speed_box.configure(text="\n".join(lines))
+                if best:
+                    self.app.toast(f"Fastest on this PC: {best[2]} ({best[1]:.0f} ms per frame).",
+                                   "success")
+                threading.Thread(target=self._detect_hw, daemon=True).start()
+        self.after(300, self._speed_tick)
+
     # -- updates --
     def check_updates(self):
         self.upd_check.configure(state="disabled", text="Checking...")
@@ -1318,6 +1391,7 @@ ROADMAP = [
     ("Available", "Cloud processing: frames uploaded to a real server (built-in or free online) "
                   "that runs the AI, with adjustable internet speed, delay and loss"),
     ("Available", "Hybrid mode, measured Edge vs Cloud comparison and a city cost calculator"),
+    ("Available", "Intel GPU / NPU / CPU acceleration with Intel OpenVINO (up to several times faster)"),
     ("Planned", "City-wide sync: messages from every junction combined into one live traffic "
                 "map and congestion dashboard"),
     ("Planned", "Instant alerts to traffic police for overspeeding, wrong-way and red-light "

@@ -11,6 +11,12 @@ import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+# extra libraries delivered by updates (e.g. Intel OpenVINO)
+for _extra in (os.path.join(HERE, "vendor"), os.path.join(HERE, "packaging", "vendor")):
+    if os.path.isdir(_extra):
+        sys.path.insert(1, _extra)
+        break
+os.environ.setdefault("OPENVINO_TELEMETRY_DISABLE", "1")
 
 
 def main():

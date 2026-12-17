@@ -248,8 +248,14 @@ class TrafficAnalyzer:
             try:
                 model.predict(np.zeros((self.h, self.w, 3), np.uint8), imgsz=int(self.s.image_size),
                               device=device, verbose=False)
-            except Exception:
-                pass
+            except Exception as e:
+                if "OpenVINO" in self.device_name:      # Intel engine failed to start -> plain CPU
+                    from ultralytics import YOLO
+                    self.warn(f"{self.device_name} could not start ({type(e).__name__}) - "
+                              "using the normal CPU mode.")
+                    model, device, self.device_name = YOLO(model_path(self.s.model_size)), "cpu", "CPU"
+                    track_args["device"] = "cpu"
+            self._events.append(("info", 0.0, f"AI running on: {self.device_name}"))
 
         writer = None
         if self.s.save_video:
@@ -449,20 +455,29 @@ class TrafficAnalyzer:
 
     # -- internals ------------------------------------------------------------
     def _load_model(self):
+        """Pick the fastest engine (NVIDIA / Intel OpenVINO / CPU) and load the model.
+        Returns (model, device, half). Falls back to plain CPU if anything goes wrong."""
         from ultralytics import YOLO
-        device, half = "cpu", False
-        if self.s.device != "CPU":
-            try:
-                import torch
-                if torch.cuda.is_available():
-                    device, half = 0, True
-                    self.device_name = "GPU"
-                elif self.s.device == "GPU":
-                    self.warn("No compatible GPU found - using CPU.")
-            except Exception:
-                pass
+        from . import accel
+        engine, device, label = accel.resolve(self.s.device)
+        if self.s.device in ("Intel GPU", "Intel NPU", "NVIDIA", "GPU") and \
+                label.split(" ")[0] == "CPU":
+            self.warn(f"{self.s.device} not found on this computer - using the CPU.")
         if self._model is not None:
-            return self._model, device, half
+            self.device_name = label if engine == "torch" else "CPU"
+            return self._model, (device if engine == "torch" else "cpu"), engine == "torch" and device == 0
+        if engine == "openvino":
+            try:
+                path = accel.openvino_model(self.s.model_size,
+                                            progress=lambda m: self._events.append(("info", 0.0, m)))
+                model = YOLO(path, task="detect")
+                self.device_name = label
+                return model, device, False
+            except Exception as e:
+                self.warn(f"Intel acceleration failed ({type(e).__name__}) - using the normal CPU mode.")
+                engine, device, label = "torch", "cpu", "CPU"
+        self.device_name = label
+        half = device == 0
         try:
             return YOLO(model_path(self.s.model_size)), device, half
         except Exception as e:

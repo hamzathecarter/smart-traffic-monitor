@@ -136,13 +136,17 @@ def install_patch(info, progress=None):
             pending = os.path.join(user_dir(), "app_pending")
             shutil.rmtree(pending, ignore_errors=True)
             z.extractall(pending)
-        # keep the AI model: copy it from the installed app if the patch doesn't include it
+        # keep the AI model and extra libraries (vendor/) if the patch doesn't include them
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         model = os.path.join(pending, "yolov8n.pt")
         if not os.path.exists(model):
-            here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             src = os.path.join(here, "yolov8n.pt")
             if os.path.exists(src):
                 shutil.copy2(src, model)
+        vendor_new = os.path.join(pending, "vendor")
+        vendor_old = os.path.join(here, "vendor")
+        if not os.path.isdir(vendor_new) and os.path.isdir(vendor_old):
+            shutil.copytree(vendor_old, vendor_new)
         return True
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

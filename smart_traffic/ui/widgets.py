@@ -1,5 +1,6 @@
 """Reusable widgets: toasts, cards, KPI tiles, navigation, image view, tables."""
 
+import os
 import re
 import time
 import tkinter as tk
@@ -343,10 +344,17 @@ class SysMonitor(ctk.CTkFrame):
         self.after(1000, self._refresh)
 
     def _init_gpu(self):
+        if os.name == "nt":                      # any GPU brand: Windows "GPU Engine" counters
+            try:
+                self._gpu = ("pdh", _WinGpuCounter())
+                self._gpu[1].read()
+                return
+            except Exception:
+                pass
         try:
             import pynvml
             pynvml.nvmlInit()
-            self._gpu = (pynvml, pynvml.nvmlDeviceGetHandleByIndex(0))
+            self._gpu = ("nvml", pynvml, pynvml.nvmlDeviceGetHandleByIndex(0))
         except Exception:
             self._gpu = False
 
@@ -389,8 +397,10 @@ class SysMonitor(ctk.CTkFrame):
                 pass
             if self._gpu:
                 try:
-                    nv, h = self._gpu
-                    v["GPU"] = float(nv.nvmlDeviceGetUtilizationRates(h).gpu)
+                    if self._gpu[0] == "pdh":
+                        v["GPU"] = self._gpu[1].read()
+                    else:
+                        v["GPU"] = float(self._gpu[1].nvmlDeviceGetUtilizationRates(self._gpu[2]).gpu)
                 except Exception:
                     pass
             self.vals = v
@@ -422,3 +432,51 @@ class SysMonitor(ctk.CTkFrame):
     def destroy(self):
         self._stop = True
         super().destroy()
+
+
+class _WinGpuCounter:
+    """GPU busy % on Windows for Intel, AMD and NVIDIA - the same numbers Task Manager shows."""
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+        self.ct = ctypes
+        self.pdh = ctypes.WinDLL("pdh")
+
+        class Value(ctypes.Structure):
+            _fields_ = [("CStatus", wintypes.DWORD), ("doubleValue", ctypes.c_double)]
+
+        class Item(ctypes.Structure):
+            _fields_ = [("szName", ctypes.c_wchar_p), ("FmtValue", Value)]
+        self.Item = Item
+        self.query = wintypes.HANDLE()
+        self.counter = wintypes.HANDLE()
+        if self.pdh.PdhOpenQueryW(None, None, ctypes.byref(self.query)) != 0:
+            raise OSError("PdhOpenQuery failed")
+        if self.pdh.PdhAddEnglishCounterW(self.query, "\\GPU Engine(*)\\Utilization Percentage",
+                                          None, ctypes.byref(self.counter)) != 0:
+            raise OSError("no GPU counters")
+        self.pdh.PdhCollectQueryData(self.query)
+
+    def read(self):
+        ct = self.ct
+        from ctypes import wintypes
+        self.pdh.PdhCollectQueryData(self.query)
+        size, count = wintypes.DWORD(0), wintypes.DWORD(0)
+        PDH_FMT_DOUBLE, PDH_MORE_DATA = 0x00000200, 0x800007D2
+        rc = self.pdh.PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, ct.byref(size),
+                                                   ct.byref(count), None)
+        if rc & 0xFFFFFFFF != PDH_MORE_DATA or not size.value:
+            return 0.0
+        buf = (ct.c_byte * size.value)()
+        rc = self.pdh.PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, ct.byref(size),
+                                                   ct.byref(count), buf)
+        if rc != 0:
+            return 0.0
+        items = ct.cast(buf, ct.POINTER(self.Item))
+        engines = {}
+        for i in range(count.value):
+            name = items[i].szName or ""
+            key = name.split("_luid_", 1)[-1]          # one GPU engine, summed over all programs
+            engines[key] = engines.get(key, 0.0) + max(0.0, items[i].FmtValue.doubleValue)
+        return min(100.0, max(engines.values(), default=0.0))

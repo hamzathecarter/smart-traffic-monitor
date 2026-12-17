@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Build output (the .exe and installer go in GitHub Releases, not in the repo)
+build/
+dist/
+*.spec
+packaging/stage/
+packaging/windows/*.exe
+packaging/*.zip
+packaging/windows/icon.ico
+
+# Results created by the app
+results_*/
+annotated_video.mp4
+
+# Model weights (downloaded automatically)
+*.pt
+
+# Videos (too big for git - keep your own test videos locally)
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# downloaded by packaging/fetch_openvino.py (goes into the update zip, not the repo)
+packaging/vendor/

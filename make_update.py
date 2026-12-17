@@ -30,6 +30,17 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
             for f in fn:
                 full = os.path.join(dp, f)
                 z.write(full, os.path.relpath(full, ROOT))
+    # Intel OpenVINO (run packaging/fetch_openvino.py first) -> "vendor/" in the app folder
+    vendor = os.path.join(ROOT, "packaging", "vendor")
+    if os.path.isdir(vendor):
+        for dp, dn, fn in os.walk(vendor):
+            dn[:] = [d for d in dn if d != "__pycache__"]
+            for f in fn:
+                full = os.path.join(dp, f)
+                z.write(full, os.path.join("vendor", os.path.relpath(full, vendor)))
+    else:
+        print("Note: packaging/vendor not found - this update has no Intel OpenVINO. "
+              "Run packaging/fetch_openvino.py to include it.")
     z.writestr("update.json", json.dumps({"version": __version__,
                                           "min_runtime": RUNTIME_VERSION}, indent=2))
 print(f"Created {out}  ({os.path.getsize(out) / 1e6:.1f} MB)")

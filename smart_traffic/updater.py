@@ -67,34 +67,42 @@ def _get(url, timeout=10):
         return json.loads(r.read().decode())
 
 
+def _release_info(rel):
+    tag = rel.get("tag_name", "")
+    assets = {a["name"]: a for a in rel.get("assets", [])}
+    patch = next((a for n, a in assets.items()
+                  if n.lower().startswith("smarttrafficmonitor-update") and n.endswith(".zip")), None)
+    setup = next((a for n, a in assets.items()
+                  if n.lower().startswith("smarttrafficmonitor-setup") and n.endswith(".exe")), None)
+    return {
+        "version": tag.lstrip("vV"),
+        "name": rel.get("name") or tag,
+        "notes": (rel.get("body") or "").strip()[:3000],
+        "page": rel.get("html_url", RELEASES_PAGE),
+        "published": (rel.get("published_at") or "")[:10],
+        "prerelease": bool(rel.get("prerelease")),
+        "patch_url": patch["browser_download_url"] if patch else None,
+        "patch_size": patch["size"] if patch else 0,
+        "setup_url": setup["browser_download_url"] if setup else None,
+        "setup_size": setup["size"] if setup else 0,
+        "newer": parse_version(tag) > parse_version(__version__),
+    }
+
+
+def latest():
+    """Info about the newest published release (newer or not). Raises on network errors."""
+    releases = _get(API + "?per_page=10")
+    rels = [r for r in releases if not r.get("draft")]
+    if not rels:
+        return None
+    rels.sort(key=lambda r: parse_version(r.get("tag_name", "")), reverse=True)
+    return _release_info(rels[0])
+
+
 def check():
     """Return info about a newer release, or None if up to date. Raises on network errors."""
-    releases = _get(API + "?per_page=10")
-    current = parse_version(__version__)
-    for rel in releases:
-        if rel.get("draft"):
-            continue
-        tag = rel.get("tag_name", "")
-        if parse_version(tag) <= current:
-            return None                     # newest release is not newer
-        assets = {a["name"]: a for a in rel.get("assets", [])}
-        patch = next((a for n, a in assets.items()
-                      if n.lower().startswith("smarttrafficmonitor-update") and n.endswith(".zip")),
-                     None)
-        setup = next((a for n, a in assets.items()
-                      if n.lower().startswith("smarttrafficmonitor-setup") and n.endswith(".exe")),
-                     None)
-        return {
-            "version": tag.lstrip("vV"),
-            "name": rel.get("name") or tag,
-            "notes": (rel.get("body") or "").strip()[:1500],
-            "page": rel.get("html_url", RELEASES_PAGE),
-            "patch_url": patch["browser_download_url"] if patch else None,
-            "patch_size": patch["size"] if patch else 0,
-            "setup_url": setup["browser_download_url"] if setup else None,
-            "setup_size": setup["size"] if setup else 0,
-        }
-    return None
+    info = latest()
+    return info if info and info["newer"] else None
 
 
 def _download(url, dest, progress=None):

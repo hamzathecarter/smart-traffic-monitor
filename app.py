@@ -21,15 +21,26 @@ def main():
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w")
 
+    if os.name == "nt":                       # own taskbar icon instead of Python's
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "hamzathecarter.SmartTrafficMonitor")
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)   # sharp text on HD screens
+        except Exception:
+            pass
+
     import customtkinter as ctk
     from PIL import Image, ImageTk
 
     from smart_traffic import APP_NAME, __version__
     from smart_traffic.config import Settings, load_json, resource_path, save_json
     from smart_traffic.ui import theme as T
-    from smart_traffic.ui.pages import (AboutPage, AnalyzePage, BenchmarkWindow, FeedbackPage,
-                                        ResultsPage, SettingsPage, open_path)
-    from smart_traffic.ui.widgets import NavItem, Toaster
+    from smart_traffic.ui.pages import (AboutPage, AnalyzePage, FeedbackPage,
+                                        ResultsPage, SettingsPage, UpdateWindow, open_path)
+    from smart_traffic.ui.cloud_pages import CloudPage, LearnPage
+    from smart_traffic.ui.widgets import NavItem, SysMonitor, Toaster
+    from smart_traffic.errors import show_error
 
     T.apply()
 
@@ -58,6 +69,8 @@ def main():
             self.pages = {
                 "analyze": AnalyzePage(self.content, self),
                 "results": ResultsPage(self.content, self),
+                "cloud": CloudPage(self.content, self),
+                "learn": LearnPage(self.content, self),
                 "settings": SettingsPage(self.content, self),
                 "feedback": FeedbackPage(self.content, self),
                 "about": AboutPage(self.content, self),
@@ -70,8 +83,21 @@ def main():
             self.protocol("WM_DELETE_WINDOW", self._on_close)
             self.after(33, self._tick)
             self.after(1500, self._flush_feedback)
+            self.update_win = None
+            if self.settings.auto_update_check:
+                self.after(4000, lambda: self.check_updates(manual=False))
             if video:
                 self.after(300, lambda: self.pages["analyze"].load_path(video))
+
+        def report_callback_exception(self, exc, val, tb):
+            """Any unexpected error inside the window: explain it, keep the app open."""
+            import traceback as _tb
+            details = "".join(_tb.format_exception(exc, val, tb))
+            print(details, file=sys.stderr)
+            try:
+                show_error(str(val) or exc.__name__, details, parent=self)
+            except Exception:
+                pass
 
         # -- layout --
         def _set_icon(self):
@@ -99,6 +125,7 @@ def main():
                 ctk.CTkLabel(rail, text="STM", font=T.font(16, "bold")).pack(pady=18)
             self.nav = {}
             for key, glyph, label in [("analyze", "▶", "Analyze"), ("results", "▤", "Results"),
+                                      ("cloud", "☁", "Cloud"), ("learn", "⇄", "Edge/Cloud"),
                                       ("settings", "⚙", "Settings"),
                                       ("feedback", "✉", "Feedback"), ("about", "ⓘ", "About")]:
                 item = NavItem(rail, glyph, label, lambda k=key: self.show_page(k))
@@ -120,6 +147,11 @@ def main():
             self.progress.set(0)
             self.progress.pack(side="right", padx=8)
             self._indeterminate = False
+            try:
+                self.sysmon = SysMonitor(bar)
+                self.sysmon.pack(side="right", padx=(0, 18))
+            except Exception:
+                self.sysmon = None
 
         def show_page(self, key):
             for k, item in self.nav.items():
@@ -140,7 +172,8 @@ def main():
             self.bind("<Escape>", lambda e: self.pages["analyze"].stop())
             self.bind("<space>", lambda e: None if typing() else
                       self.pages["analyze"].toggle_pause())
-            for i, k in enumerate(["analyze", "results", "settings", "feedback", "about"], 1):
+            for i, k in enumerate(["analyze", "results", "cloud", "learn", "settings",
+                                   "feedback", "about"], 1):
                 self.bind(f"<Control-Key-{i}>", lambda e, k=k: self.show_page(k))
 
         # -- services used by pages --
@@ -185,10 +218,7 @@ def main():
             save_json("recent.json", self.recent)
 
         def open_benchmark(self):
-            if self.bench is not None and self.bench.winfo_exists():
-                self.bench.focus()
-                return
-            self.bench = BenchmarkWindow(self)
+            self.show_page("cloud")
 
         # -- loop --
         def _tick(self):
@@ -204,6 +234,7 @@ def main():
                         res = msg[1]
                         self.pages["analyze"].finished(res)
                         self.pages["results"].load(res.output_dir)
+                        self.pages["results"].show_banner(fresh=True)
                         self.status(f"Saved to {res.output_dir}")
                         n = res.summary["traffic_study"]["volume_counted"]
                         self.toast(f"Analysis complete - {n} vehicles counted, "
@@ -213,18 +244,47 @@ def main():
                                        "because of errors (results are still valid).", "info")
                         self.show_page("results")
                         if self.settings.open_when_done:
-                            open_path(res.files.get("annotated_video"))
+                            self.pages["results"].play_video()
                     elif kind == "failed":
                         self.pages["analyze"].finished(error=msg[1])
-                        self.status("Stopped")
-                        self.toast(f"Could not analyse: {msg[1]}", "error", duration=8)
+                        self.status("Stopped - see the message for help")
+                        show_error(msg[1], msg[2] if len(msg) > 2 else "", parent=self)
+                    elif kind == "error":
+                        show_error(msg[1], msg[2] if len(msg) > 2 else "", parent=self)
+                    elif kind == "update":
+                        self._on_update(*msg[1:])
                     elif kind == "feedback":
                         self.pages["feedback"].sent(msg[1], msg[2])
+                    elif kind == "call":
+                        msg[1]()
                 self.pages["analyze"].tick()
                 self.toaster.tick()
             except Exception:
                 traceback.print_exc()
             self.after(33, self._tick)
+
+        def check_updates(self, manual=False, done=None):
+            """Ask GitHub for a newer version in the background."""
+            def work():
+                from smart_traffic import updater
+                try:
+                    info = updater.check()
+                    self.post(("update", info, manual, done, None))
+                except Exception as e:
+                    self.post(("update", None, manual, done, e))
+            threading.Thread(target=work, daemon=True).start()
+
+        def _on_update(self, info, manual, done, error):
+            if done:
+                done(info, error)
+            if not info:
+                return
+            skipped = (load_json("update.json", {}) or {}).get("skip")
+            if skipped == info["version"] and not manual:
+                return
+            if self.update_win is None or not self.update_win.winfo_exists():
+                self.update_win = UpdateWindow(self, info)
+            self.update_win.lift()
 
         def _flush_feedback(self):
             def work():
@@ -243,11 +303,39 @@ def main():
                 page.stop()
                 page.worker.join(timeout=4)
             self.save_settings_now()
+            try:
+                from smart_traffic import server_manager
+                server_manager.stop()
+            except Exception:
+                pass
             self.destroy()
 
     video = sys.argv[1] if len(sys.argv) > 1 and os.path.exists(sys.argv[1]) else None
     App(video).mainloop()
 
 
+def run_safely():
+    """Start the app; if it fails to start, show a friendly error window with fixes."""
+    try:
+        main()
+    except Exception as e:
+        import traceback
+        details = traceback.format_exc()
+        try:
+            from smart_traffic.errors import show_error
+            show_error(f"The app could not start: {e}", details, fatal=True)
+        except Exception:
+            try:                                   # last resort: plain message
+                import tkinter as tk
+                from tkinter import messagebox
+                r = tk.Tk()
+                r.withdraw()
+                messagebox.showerror("Smart Traffic Monitor",
+                                     f"The app could not start.\n\n{e}\n\n"
+                                     "Please reinstall the latest version from GitHub.")
+            except Exception:
+                pass
+
+
 if __name__ == "__main__":
-    main()
+    run_safely()

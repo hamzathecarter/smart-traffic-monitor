@@ -119,15 +119,26 @@ class Results:
 
 
 class _LogForwarder(logging.Handler):
-    """Turns ultralytics warnings (e.g. 'NMS time limit exceeded') into toasts."""
+    """Turns ultralytics warnings into toasts.
+
+    'NMS time limit exceeded' is harmless for one image at a time: the boxes for that
+    frame are already finished when the warning is printed (it only means the computer
+    was busy for a moment). It is counted and explained once instead of repeating."""
 
     def __init__(self, warn):
         super().__init__(level=logging.WARNING)
         self.warn = warn
+        self.nms_slow = 0
 
     def emit(self, record):
         try:
             msg = record.getMessage().replace("WARNING", "").strip(" ⚠️:")
+            if "NMS time limit" in msg:
+                self.nms_slow += 1
+                if self.nms_slow == 1:
+                    self.warn("Your computer was busy for a moment (slow NMS step). "
+                              "Results are not affected.")
+                return
             self.warn(msg[:160])
         except Exception:
             pass
@@ -171,6 +182,10 @@ class TrafficAnalyzer:
         self.device_name = "CPU"
         self._events = []
         self.cloud = None
+        self.remote = None            # CloudProcessor when processing == "Cloud"
+        self.mode = self.s.processing if self.s.processing in ("Edge", "Cloud", "Hybrid") else "Edge"
+        self.infer_ms = []            # edge: AI time per frame
+        self.nms_slow = 0
 
     # -- public ---------------------------------------------------------------
     def stop(self):
@@ -191,7 +206,19 @@ class TrafficAnalyzer:
         forwarder = _LogForwarder(self.warn)
         ul_logger = logging.getLogger("ultralytics")
         ul_logger.addHandler(forwarder)
-        model, device, half = self._load_model()
+        model = device = half = None
+        if self.mode == "Cloud":
+            from .cloud_client import CloudProcessor
+            self.remote = CloudProcessor(self.s, warn=self.warn)
+            try:
+                info = self.remote.connect()
+            except Exception as e:
+                ul_logger.removeHandler(forwarder)
+                raise VideoError(str(e))
+            self.device_name = "Cloud · " + str(info.get("device", "server"))
+            self._events.append(("info", 0.0, f"Connected to cloud server {self.remote.base}"))
+        else:
+            model, device, half = self._load_model()
 
         try:
             src = FrameSource(self.source, warn=self.warn)
@@ -200,7 +227,11 @@ class TrafficAnalyzer:
             raise VideoError(str(e))
         self.w, self.h, self.fps = src.width, src.height, src.fps
         self.heat = np.zeros((self.h // 8 + 1, self.w // 8 + 1), np.float32)
-        self.cloud = CloudSync(self.output_dir, self.s.camera_name, self.s.cloud_url, self.warn)
+        sync_url = self.s.cloud_url
+        if self.mode == "Hybrid" and not sync_url:
+            sync_url = self.s.server_url() + "/api/ingest"
+        self.cloud = CloudSync(self.output_dir, self.s.camera_name, sync_url, self.warn,
+                               key=self.s.cloud_api_key if self.mode == "Hybrid" else "")
 
         stride = 1 if self.live else max(1, int(self.s.frame_stride))
         tracker_cfg = self._tracker_config(stride)
@@ -210,9 +241,15 @@ class TrafficAnalyzer:
 
         track_args = dict(persist=True, classes=class_ids, conf=self.s.confidence,
                           imgsz=int(self.s.image_size), tracker=tracker_cfg, device=device,
-                          verbose=False)
+                          max_det=300, verbose=False)
         if half:
             track_args["half"] = True
+        if model is not None:            # warm-up: the first inference is slow otherwise
+            try:
+                model.predict(np.zeros((self.h, self.w, 3), np.uint8), imgsz=int(self.s.image_size),
+                              device=device, verbose=False)
+            except Exception:
+                pass
 
         writer = None
         if self.s.save_video:
@@ -238,10 +275,17 @@ class TrafficAnalyzer:
                     self.background = frame.copy()
 
                 try:
-                    results = model.track(frame, **track_args)
-                    boxes = results[0].boxes
+                    if self.remote is not None:
+                        boxes = self.remote.track(frame, idx)
+                    else:
+                        t_ai = time.perf_counter()
+                        results = model.track(frame, **track_args)
+                        self.infer_ms.append((time.perf_counter() - t_ai) * 1000)
+                        boxes = results[0].boxes
                     consecutive_errors = 0
                 except Exception as e:
+                    if type(e).__name__ == "CloudError":
+                        raise VideoError(str(e))
                     self.skipped += 1
                     consecutive_errors += 1
                     self.warn(f"Frame {idx} skipped: {str(e)[:120]}")
@@ -281,6 +325,9 @@ class TrafficAnalyzer:
             if writer is not None:
                 writer.release()
             ul_logger.removeHandler(forwarder)
+            self.nms_slow = forwarder.nms_slow
+            if self.remote is not None:
+                self.remote.close()
             try:
                 self._publish_summary(self.t_media, last_crossings, final=True)
                 self.cloud.close()
@@ -319,6 +366,9 @@ class TrafficAnalyzer:
             "skipped": self.skipped,
             "device": self.device_name,
             "cloud_msgs": self.cloud.sent if self.cloud else 0,
+            "mode": self.mode,
+            "net": self.remote.stats() if self.remote is not None else None,
+            "ai_ms": statistics.mean(self.infer_ms[-30:]) if self.infer_ms else 0.0,
         }
 
     def summary(self):
@@ -368,13 +418,34 @@ class TrafficAnalyzer:
             "traffic_study": traffic_study(self, vehicles, duration),
             "edge_cloud": {"messages": self.cloud.sent if self.cloud else 0,
                            "bytes": self.cloud.bytes if self.cloud else 0,
-                           "cloud_url_set": bool(self.s.cloud_url)},
+                           "delivered": self.cloud.delivered if self.cloud else 0,
+                           "cloud_url_set": bool(self.cloud and self.cloud.url)},
+            "processing": self.processing_stats(),
             "settings": {"speed_limit_kmh": self.s.speed_limit_kmh,
                          "wrong_way_direction": self.s.wrong_way,
                          "orientation": self.s.orientation,
                          "model": self.s.model_size, "device": self.device_name,
                          "lanes": self.s.lanes, "lane_capacity": self.s.lane_capacity},
         }
+
+    def processing_stats(self):
+        """Where the AI ran and what it cost in time and data."""
+        d = {"mode": self.mode, "frames": self.processed,
+             "proc_fps": round(self.processed / self.elapsed, 2) if self.elapsed else 0.0,
+             "wall_time_s": round(self.elapsed, 1), "nms_slow_events": self.nms_slow,
+             "json_bytes": self.cloud.bytes if self.cloud else 0,
+             "json_messages": self.cloud.sent if self.cloud else 0}
+        if self.remote is not None:
+            d.update(self.remote.stats())
+            d["ms_per_frame"] = d["avg_roundtrip_ms"]
+            d["data_up_mb"] = d["upload_mb"]
+        else:
+            ms = self.infer_ms
+            d.update({"avg_ai_ms": round(statistics.mean(ms), 1) if ms else 0.0,
+                      "ms_per_frame": round(statistics.mean(ms), 1) if ms else 0.0,
+                      "frames_lost": 0, "lost_pct": 0.0,
+                      "data_up_mb": round((self.cloud.bytes if self.cloud else 0) / 1e6, 4)})
+        return d
 
     # -- internals ------------------------------------------------------------
     def _load_model(self):
@@ -405,9 +476,9 @@ class TrafficAnalyzer:
         fps = self.fps / stride
         cfg = (
             "tracker_type: bytetrack\n"
-            "track_high_thresh: 0.25\n"
-            "track_low_thresh: 0.1\n"
-            "new_track_thresh: 0.4\n"
+            "track_high_thresh: 0.2\n"
+            "track_low_thresh: 0.08\n"
+            "new_track_thresh: 0.3\n"
             f"track_buffer: {max(30, int(self.s.track_memory_sec * fps))}\n"
             "match_thresh: 0.8\n"
             "fuse_score: True\n"

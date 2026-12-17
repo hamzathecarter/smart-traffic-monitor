@@ -1,6 +1,6 @@
 """Smart Traffic Monitor - edge AI traffic analysis for video files and live CCTV."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 __author__ = "Muhammad Hamza"
 APP_NAME = "Smart Traffic Monitor"
 

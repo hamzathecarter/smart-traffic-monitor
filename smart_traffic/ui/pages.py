@@ -98,6 +98,8 @@ class AnalyzePage(Page):
                                              command=self._pick_recent, font=T.font(12))
         self.recent_menu.set("Recent")
         self.recent_menu.pack(side="left", padx=(8, 16))
+        self.snap_btn = ghost_button(inner, "Snapshot", self.snapshot, width=84, height=38)
+        self.snap_btn.pack(side="right", padx=(8, 0))
         self.stop_btn = danger_button(inner, "Stop", self.stop, width=78, state="disabled")
         self.stop_btn.pack(side="right")
         self.pause_btn = ghost_button(inner, "Pause", self.toggle_pause, width=78, height=38,
@@ -139,6 +141,12 @@ class AnalyzePage(Page):
 
         q = Card(side, title="Quick controls")
         q.pack(fill="x", pady=(8, 0))
+        self.proc = ctk.CTkSegmentedButton(q, values=["Edge", "Cloud", "Hybrid"],
+                                           command=self._proc_changed, font=T.font(12))
+        self._labeled(q, "Process on", self.proc)
+        self.proc_hint = ctk.CTkLabel(q, text="", font=T.font(11), text_color=T.MUTED,
+                                      anchor="w", justify="left", wraplength=260)
+        self.proc_hint.pack(fill="x", padx=18, pady=(2, 4))
         self.orient = ctk.CTkSegmentedButton(q, values=["Horizontal", "Vertical"],
                                              command=self._orient_changed, font=T.font(12))
         self._labeled(q, "Counting line", self.orient)
@@ -186,6 +194,12 @@ class AnalyzePage(Page):
         self.limit_lbl.configure(text="Off" if s.speed_limit_kmh < 1 else
                                  f"{s.speed_limit_kmh:.0f} km/h")
         self.wrong.set(s.wrong_way)
+        self.proc.set(s.processing)
+        self.proc_hint.configure(text={
+            "Edge": "AI on this device (fastest, private).",
+            "Cloud": "Frames uploaded to the cloud server, AI runs there. See the Cloud page.",
+            "Hybrid": "AI here + live JSON summaries to the cloud server.",
+        }.get(s.processing, ""))
         self.refresh_recent()
 
     def _orient_changed(self, v):
@@ -203,6 +217,27 @@ class AnalyzePage(Page):
 
     def _wrong_changed(self, v):
         self.app.set_setting("wrong_way", v)
+
+    def _proc_changed(self, v):
+        if self.busy:
+            self.proc.set(self.app.settings.processing)
+            self.app.toast("Stop the current analysis to change where it runs.", "info")
+            return
+        self.app.set_setting("processing", v)
+        self.refresh_controls()
+
+    def snapshot(self):
+        frame = self.latest.frame if self.latest is not None else self.preview
+        if frame is None:
+            self.app.toast("Nothing to save yet - open a video first.", "info")
+            return
+        from ..config import documents_dir
+        folder = os.path.join(self.analyzer.output_dir if self.analyzer and self.busy
+                              else documents_dir(), "snapshots")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, time.strftime("snapshot_%Y%m%d_%H%M%S.png"))
+        cv2.imwrite(path, frame)
+        self.app.toast(f"Snapshot saved: {path}", "success")
 
     def _click_line(self, e):
         if self.busy or self.preview is None:
@@ -347,7 +382,30 @@ class AnalyzePage(Page):
         self.pause_btn.configure(state="normal", text="Pause")
         self.stop_btn.configure(state="normal")
         self.app.set_progress(0, indeterminate=self.analyzer.live)
+        mode = settings.processing
+        if mode in ("Cloud", "Hybrid"):
+            self.app.status("Connecting to the cloud server...")
+            self.worker = threading.Thread(target=lambda: time.sleep(30), daemon=True)  # busy
+            self.worker.start()
+            self.app.pages["cloud"].ensure_server(lambda ok, err=None: self._server_ready(ok, err))
+            return
         self.app.status("Loading AI model...")
+        self.worker = threading.Thread(target=self._work, daemon=True)
+        self.worker.start()
+
+    def _server_ready(self, ok, err=None):
+        mode = self.analyzer.mode
+        if not ok and mode == "Cloud":
+            self.worker = None
+            self.finished(error=err)
+            from ..errors import show_error
+            show_error(f"Cloud server not available: {err}", "", parent=self.app)
+            return
+        if not ok:
+            self.app.toast("Cloud server not reachable - the JSON is still saved on this PC.",
+                           "warning")
+        self._log("info", 0, f"Processing on: {mode}")
+        self.app.status("Uploading frames to the cloud..." if mode == "Cloud" else "Loading AI model...")
         self.worker = threading.Thread(target=self._work, daemon=True)
         self.worker.start()
 
@@ -403,13 +461,25 @@ class AnalyzePage(Page):
                 self.k["speed"].set(f"{st['avg_speed']:.0f}", "km/h (est.)")
                 self.k["alerts"].set(str(st["alerts"]), "speed / wrong way")
                 frames = f"{up.index + 1}/{up.total}" if up.total else f"{up.index + 1}"
+                if st.get("net"):
+                    n = st["net"]
+                    right = (f"☁ Cloud  ·  {n['last_roundtrip_ms']:.0f} ms/frame  ·  "
+                             f"{n['upload_mb']:.1f} MB up  ·  {n['lost_pct']:.0f}% lost"
+                             + ("  ·  INTERNET CUT" if n["outage"] else ""))
+                else:
+                    right = (f"{st.get('mode', 'Edge')}  ·  {st['device']}  ·  "
+                             f"{st['proc_fps']:.1f} fps  ·  {st['cloud_msgs']} JSON msgs")
                 self.app.status(("Paused  ·  " if self.paused else "") +
-                                f"{clock(st['time_s'])}  ·  frame {frames}",
-                                right=f"{st['device']}  ·  {st['proc_fps']:.1f} fps  ·  "
-                                      f"{st['cloud_msgs']} edge msgs")
+                                f"{clock(st['time_s'])}  ·  frame {frames}", right=right)
         while self.events:
             kind, t, text = self.events.pop(0)
             self._log(kind, t, text)
+            if kind == "alert" and self.app.settings.alert_sound:
+                try:
+                    import winsound
+                    winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+                except Exception:
+                    self.app.bell()
 
     def _clear_log(self):
         self.log.configure(state="normal")
@@ -426,6 +496,7 @@ class AnalyzePage(Page):
         self.log.configure(state="disabled")
 
     def finished(self, res=None, error=None):
+        self.app.status(self.app.status_lbl.cget("text"), right="")
         self.start_btn.configure(state="normal")
         self.pause_btn.configure(state="disabled", text="Pause")
         self.stop_btn.configure(state="disabled")
@@ -445,15 +516,54 @@ class ResultsPage(Page):
         self.sub.pack(side="left", padx=14, pady=(8, 0))
         btns = ctk.CTkFrame(self.head, fg_color="transparent")
         btns.pack(side="right")
-        self.b_report = primary_button(btns, "Open full report", lambda: self._open("report.html"),
-                                       width=150, state="disabled")
-        self.b_video = ghost_button(btns, "Play video", lambda: self._open("annotated_video.mp4"),
-                                    width=100, state="disabled")
-        self.b_folder = ghost_button(btns, "Folder", lambda: self._open(""), width=80,
+        self.b_video = primary_button(btns, "▶  Check your result video", self.play_video,
+                                      width=210, state="disabled")
+        self.b_report = ghost_button(btns, "Full report", lambda: self._open("report.html"),
+                                     width=100, state="disabled")
+        self.b_copy = ghost_button(btns, "Copy summary", self.copy_summary, width=110,
+                                   state="disabled")
+        self.b_folder = ghost_button(btns, "Folder", lambda: self._open(""), width=70,
                                      state="disabled")
-        self.b_load = ghost_button(btns, "Open previous...", self.choose_folder, width=130)
-        for b in (self.b_load, self.b_folder, self.b_video, self.b_report):
+        self.recent_res = ctk.CTkOptionMenu(btns, values=["Open previous..."], width=150,
+                                            height=34, command=self._pick_result, font=T.font(12))
+        self.recent_res.set("Open previous...")
+        for b in (self.recent_res, self.b_folder, self.b_copy, self.b_report, self.b_video):
             b.pack(side="right", padx=(8, 0))
+
+        # banner shown after a run: result video + try sending the JSON to the cloud
+        self.banner = ctk.CTkFrame(self, fg_color="transparent")
+        self.banner.grid_columnconfigure((0, 1), weight=1, uniform="b")
+        vb = ctk.CTkFrame(self.banner, fg_color="#1c2230", corner_radius=12, border_width=1,
+                          border_color=T.BORDER)
+        vb.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        ctk.CTkLabel(vb, text="🎬  Your result video is ready", font=T.font(14, "bold"),
+                     anchor="w").pack(fill="x", padx=16, pady=(12, 0))
+        ctk.CTkLabel(vb, text="Watch every vehicle with its ID, speed and direction - right here, "
+                              "no need to open folders.", font=T.font(12), text_color=T.SUB,
+                     anchor="w", justify="left", wraplength=480).pack(fill="x", padx=16)
+        primary_button(vb, "▶  Check your result video", self.play_video, width=220,
+                       height=34).pack(anchor="w", padx=16, pady=(8, 12))
+        self.json_card = ctk.CTkFrame(self.banner, fg_color="#1d2417", corner_radius=12,
+                                      border_width=1, border_color="#3a5a2a")
+        self.json_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        top = ctk.CTkFrame(self.json_card, fg_color="transparent")
+        top.pack(fill="x", padx=16, pady=(12, 0))
+        Pill(top, "NEW", color=T.GREEN, bg="#12301f").pack(side="left")
+        ctk.CTkLabel(top, text="Try our new feature!", font=T.font(14, "bold")).pack(
+            side="left", padx=8)
+        ctk.CTkLabel(self.json_card, text="Send this run's JSON (structured data - counts, "
+                                          "speeds, alerts) to the cloud server now for testing, "
+                                          "and watch it arrive on the server dashboard.",
+                     font=T.font(12), text_color=T.SUB, anchor="w", justify="left",
+                     wraplength=480).pack(fill="x", padx=16)
+        jrow = ctk.CTkFrame(self.json_card, fg_color="transparent")
+        jrow.pack(fill="x", padx=16, pady=(8, 12))
+        self.json_btn = primary_button(jrow, "☁  Send JSON to cloud", self.send_json, width=190,
+                                       height=34)
+        self.json_btn.pack(side="left")
+        self.json_lbl = ctk.CTkLabel(jrow, text="", font=T.font(11), text_color=T.SUB)
+        self.json_lbl.pack(side="left", padx=10)
+        self.json_state = None
 
         kpis = ctk.CTkFrame(self, fg_color="transparent")
         kpis.pack(fill="x", padx=28)
@@ -485,7 +595,8 @@ class ResultsPage(Page):
                                    segmented_button_fg_color=T.PANEL,
                                    segmented_button_unselected_color=T.PANEL)
         self.tabs.pack(fill="both", expand=True, padx=28, pady=(12, 18))
-        for name in ("Overview", "Traffic study", "Vehicles", "Alerts", "Heatmap", "Edge data"):
+        for name in ("Overview", "Traffic study", "Vehicles", "Alerts", "Heatmap", "Edge data",
+                     "Edge vs Cloud"):
             self.tabs.add(name)
         self.chart = ImageView(self.tabs.tab("Overview"), "Charts appear here.", bg=T.CARD)
         self.chart.pack(fill="both", expand=True)
@@ -516,11 +627,178 @@ class ResultsPage(Page):
         self.edge_info.pack(fill="x")
         self.edge_box = ctk.CTkTextbox(ed, font=T.font(11, mono=True), wrap="none")
         self.edge_box.pack(fill="both", expand=True, pady=(8, 0))
+        erow = ctk.CTkFrame(ed, fg_color="transparent")
+        erow.pack(fill="x", pady=(8, 0))
+        ghost_button(erow, "☁  Send this JSON to the cloud server", self.send_json,
+                     width=260).pack(side="left")
+        ghost_button(erow, "Open server dashboard ↗",
+                     lambda: webbrowser.open(self.app.settings.server_url() + "/"),
+                     width=180).pack(side="left", padx=8)
+
+        ec = self.tabs.tab("Edge vs Cloud")
+        ec.grid_columnconfigure(0, weight=1)
+        ec.grid_rowconfigure(2, weight=1)
+        self.ec_info = ctk.CTkLabel(ec, text="", font=T.font(12), text_color=T.SUB, anchor="w",
+                                    justify="left", wraplength=1100)
+        self.ec_info.grid(row=0, column=0, sticky="ew", pady=(2, 6))
+        self.ec_table = DataTable(ec)
+        self.ec_table.auto_height = True
+        self.ec_table.grid(row=1, column=0, sticky="ew")
+        self.ec_chart = ImageView(ec, "", bg=T.CARD)
+        self.ec_chart.grid(row=2, column=0, sticky="nsew", pady=(8, 0))
+        ghost_button(ec, "⇄  Run a new Edge vs Cloud comparison",
+                     lambda: self.app.show_page("cloud"), width=260).grid(row=3, column=0,
+                                                                         sticky="w", pady=(8, 0))
+        self.after(800, self._tick)
 
     def choose_folder(self):
         folder = filedialog.askdirectory(title="Open a results_... folder")
         if folder:
             self.load(folder)
+
+    def _recent_list(self):
+        from ..config import load_json
+        return [f for f in (load_json("recent_results.json", []) or []) if os.path.isdir(f)]
+
+    def refresh_recent(self):
+        items = self._recent_list()[:10]
+        self._recent_map = {f"{os.path.basename(f)[:40]}": f for f in items}
+        self.recent_res.configure(values=list(self._recent_map) + ["Browse..."])
+        self.recent_res.set("Open previous...")
+
+    def _pick_result(self, label):
+        self.recent_res.set("Open previous...")
+        if label == "Browse...":
+            self.choose_folder()
+        elif label in getattr(self, "_recent_map", {}):
+            self.load(self._recent_map[label])
+
+    def play_video(self):
+        path = os.path.join(self.folder or "", "annotated_video.mp4")
+        if not self.folder or not os.path.exists(path):
+            self.app.toast("This result has no saved video (turn on 'Save annotated video' in "
+                           "Settings).", "warning")
+            return
+        from .player import VideoPlayer
+        VideoPlayer(self.app, path)
+
+    def copy_summary(self):
+        s = self.summary or {}
+        ts = s.get("traffic_study", {})
+        lines = [f"Smart Traffic Monitor - {s.get('road_name') or s.get('source', '')}",
+                 f"Analysed: {s.get('video_duration_s', 0)} s  ({s.get('created', '')})",
+                 f"Vehicles counted: {ts.get('volume_counted', 0)}  |  Flow: "
+                 f"{ts.get('flow_vph', 0):,.0f} veh/h  |  {ts.get('pcu_per_hour', 0):,.0f} PCU/h",
+                 f"V/C: {ts.get('vc_ratio', 0)}  |  Level of Service: {ts.get('los', '-')} "
+                 f"({ts.get('los_meaning', '')})",
+                 f"Space-mean speed: {ts.get('space_mean_speed_kmh', 0)} km/h",
+                 f"Processed on: {s.get('processing', {}).get('mode', 'Edge')}"]
+        for t, d in (s.get("by_type") or {}).items():
+            lines.append(f"  {t}: {d['total']} (avg {d['avg_speed_kmh']} km/h)")
+        self.app.clipboard_clear()
+        self.app.clipboard_append("\n".join(lines))
+        self.app.toast("Summary copied - paste it into your report or chat.", "success")
+
+    def show_banner(self, fresh=True):
+        has_video = self.folder and os.path.exists(os.path.join(self.folder, "annotated_video.mp4"))
+        mode = (self.summary or {}).get("processing", {}).get("mode", "Edge")
+        if fresh and (has_video or mode != "Cloud"):
+            self.banner.pack(fill="x", padx=28, pady=(0, 10), after=self.head)
+            if mode == "Cloud":
+                self.json_card.grid_remove()
+            else:
+                self.json_card.grid()
+                self.json_lbl.configure(text="")
+                self.json_btn.configure(state="normal", text="☁  Send JSON to cloud")
+        else:
+            self.banner.pack_forget()
+
+    def send_json(self):
+        path = os.path.join(self.folder or "", "edge_payloads.jsonl")
+        if not self.folder or not os.path.exists(path):
+            self.app.toast("This result has no JSON messages.", "warning")
+            return
+        self.json_btn.configure(state="disabled", text="Connecting...")
+        self.json_lbl.configure(text="Starting the cloud server...")
+        s = self.app.settings
+
+        def go(ok, err=None):
+            if not ok:
+                self.json_btn.configure(state="normal", text="☁  Send JSON to cloud")
+                self.json_lbl.configure(text="Cloud server not available")
+                self.app.toast(f"Cloud server not available: {err}", "error")
+                return
+            webbrowser.open(s.server_url() + "/")
+            self.json_btn.configure(text="Sending...")
+
+            def work():
+                from ..cloud_client import send_json_lines
+                try:
+                    n, b = send_json_lines(s.server_url(), path, s.cloud_api_key.strip(),
+                                           progress=lambda i, t: setattr(self, "json_state",
+                                                                         ("prog", i, t)))
+                    self.json_state = ("done", n, b)
+                except Exception as e:
+                    self.json_state = ("err", str(e))
+            threading.Thread(target=work, daemon=True).start()
+        self.app.pages["cloud"].ensure_server(go)
+
+    def _tick(self):
+        st, self.json_state = self.json_state, None
+        if st:
+            if st[0] == "prog":
+                self.json_lbl.configure(text=f"Sending message {st[1]} of {st[2]}...")
+            elif st[0] == "done":
+                self.json_btn.configure(state="normal", text="☁  Send again")
+                m = "message" if st[1] == 1 else "messages"
+                self.json_lbl.configure(text=f"✓ {st[1]} {m} · {st[2]:,} bytes delivered")
+                self.app.toast(f"{st[1]} JSON {m} ({st[2]:,} bytes) delivered to the cloud. "
+                               "Check the server dashboard.", "success")
+            else:
+                self.json_btn.configure(state="normal", text="☁  Send JSON to cloud")
+                self.json_lbl.configure(text="Failed")
+                self.app.toast(f"Sending failed: {st[1]}", "error")
+        self.after(300, self._tick)
+
+    def _fill_compare(self, folder, s):
+        cmp_ = s.get("comparison")
+        if cmp_ is None:
+            try:
+                with open(os.path.join(folder, "edge_vs_cloud.json"), encoding="utf-8") as f:
+                    cmp_ = json.load(f)
+            except Exception:
+                cmp_ = None
+        if cmp_:
+            from ..cloud_compare import table_rows
+            self.ec_info.configure(text=f"Measured comparison on the first {cmp_.get('seconds')} s "
+                                        f"of {cmp_.get('video')} - same video, AI on this device vs "
+                                        "AI in the cloud.")
+            self.ec_table.set(["Measured", "Edge", "Cloud"], table_rows(cmp_),
+                              widths={"Measured": 260, "Edge": 260, "Cloud": 300})
+            img = cv2.imread(os.path.join(folder, "edge_vs_cloud.png"))
+            self.ec_chart.show(img) if img is not None else self.ec_chart.clear()
+            return
+        p = s.get("processing") or {"mode": "Edge"}
+        mode = p.get("mode", "Edge")
+        rows = [("Processed on", mode), ("Frames processed", str(p.get("frames", s.get("frames_processed", 0)))),
+                ("Time per frame", f"{p.get('ms_per_frame', 0):.0f} ms"),
+                ("Frames per second", f"{p.get('proc_fps', 0):.1f}")]
+        if mode == "Cloud":
+            rows += [("  of which network", f"{p.get('avg_network_ms', 0):.0f} ms"),
+                     ("  of which AI on the server", f"{p.get('avg_server_ms', 0):.0f} ms"),
+                     ("Slowest 5% of frames", f"{p.get('p95_roundtrip_ms', 0):.0f} ms"),
+                     ("Frames lost on the way", f"{p.get('frames_lost', 0)} ({p.get('lost_pct', 0)} %)"),
+                     ("Uploaded", f"{p.get('upload_mb', 0)} MB  ({p.get('avg_frame_kb', 0)} KB per frame)"),
+                     ("Server", f"{p.get('server', '')}  ({p.get('server_device', '')})")]
+        else:
+            ec = s.get("edge_cloud", {})
+            rows += [("Data that would leave the camera", f"{ec.get('bytes', 0):,} bytes of JSON"),
+                     ("JSON messages", str(ec.get("messages", 0))),
+                     ("Delivered to a cloud server", str(ec.get("delivered", 0)))]
+        self.ec_info.configure(text="This run only. Run a comparison to measure Edge and Cloud "
+                                    "side by side on the same video.")
+        self.ec_table.set(["", "This run"], rows, widths={"": 260, "This run": 420})
+        self.ec_chart.clear()
 
     def _open(self, name):
         if self.folder and not open_path(os.path.join(self.folder, name) if name else self.folder):
@@ -536,11 +814,16 @@ class ResultsPage(Page):
                            "error")
             return
         self.folder, self.summary = folder, s
+        from ..config import load_json, save_json
+        rec = [folder] + [f for f in (load_json("recent_results.json", []) or []) if f != folder]
+        save_json("recent_results.json", rec[:15])
+        self.refresh_recent()
+        self.show_banner(fresh=False)
         ts = s.get("traffic_study", {})
         title = s.get("road_name") or s.get("source", "")
         self.sub.configure(text=f"{title}  ·  {s.get('video_duration_s', 0)} s analysed  ·  "
                                 f"{s.get('created', '')}")
-        for b in (self.b_report, self.b_video, self.b_folder):
+        for b in (self.b_report, self.b_video, self.b_folder, self.b_copy):
             b.configure(state="normal")
         grade = ts.get("los", "–")
         self.los_badge.configure(text=grade, fg_color=T.LOS_COLORS.get(grade, T.CARD_HI),
@@ -564,7 +847,11 @@ class ResultsPage(Page):
                        widths={"vehicle_id": 80, "type": 100, "alerts": 160})
         self._fill_csv(self.alerts, os.path.join(folder, "alerts.csv"))
         self._fill_edge(folder, s)
+        self._fill_compare(folder, s)
         self.tabs.set("Overview")
+
+    def on_show(self):
+        self.refresh_recent()
 
     def _fill_study(self, ts):
         if not ts:
@@ -648,12 +935,43 @@ class SettingsPage(Page):
         self.w = {}
         sc = self.scroll
 
+        c = Card(sc, "Updates", "New versions install in one click - no reinstalling.")
+        c.pack(fill="x", padx=12, pady=8)
+        urow = ctk.CTkFrame(c, fg_color="transparent")
+        urow.pack(fill="x", padx=18, pady=(0, 4))
+        ctk.CTkLabel(urow, text=f"Installed: v{__version__}", font=T.font(13, "bold")).pack(
+            side="left")
+        self.upd_state = ctk.CTkLabel(urow, text="", font=T.font(12), text_color=T.SUB)
+        self.upd_state.pack(side="left", padx=14)
+        self.upd_notes = ctk.CTkTextbox(c, height=120, font=T.font(12), wrap="word",
+                                        fg_color=T.PANEL)
+        self.upd_notes.insert("end", "Press 'Check for updates' to see the latest release.")
+        self.upd_notes.configure(state="disabled")
+        self.upd_notes.pack(fill="x", padx=18, pady=(4, 6))
+        brow = ctk.CTkFrame(c, fg_color="transparent")
+        brow.pack(fill="x", padx=18, pady=(2, 4))
+        self.upd_check = primary_button(brow, "Check for updates", self.check_updates, width=160,
+                                        height=34)
+        self.upd_check.pack(side="left")
+        self.upd_install = ghost_button(brow, "Update now", self.install_update, width=110,
+                                        state="disabled")
+        self.upd_install.pack(side="left", padx=8)
+        from ..updater import RELEASES_PAGE
+        ghost_button(brow, "All releases ↗", lambda: webbrowser.open(RELEASES_PAGE),
+                     width=120).pack(side="left")
+        self._switch(c, "auto_update_check", "Check for updates when the app starts")
+        ctk.CTkFrame(c, height=8, fg_color="transparent").pack()
+        self.upd_info = None
+        self.upd_result = None
+        self.after(500, self._upd_tick)
+
         c = Card(sc, "Detection", "Choose speed vs accuracy for your computer.")
         c.pack(fill="x", padx=12, pady=8)
         self._seg(c, "model_size", "AI model", list(MODEL_SIZES),
                   "Fast runs on any laptop. Balanced/Accurate download once (22-52 MB).")
-        self._seg(c, "image_size", "Detail level", ["480", "640", "960"],
-                  "Higher finds small/far vehicles better but is slower.", cast=int)
+        self._seg(c, "image_size", "Detail level", ["480", "640", "960", "1280"],
+                  "Higher finds small, far-away vehicles: 960 finds ~20% more than 640, 1280 "
+                  "~30% more, but each step is about 2× slower. 640 for slow laptops.", cast=int)
         self._seg(c, "device", "Processor", ["Auto", "CPU", "GPU"],
                   "Auto uses an NVIDIA GPU when available.")
         self._slider(c, "confidence", "Detection confidence", 0.05, 0.8, 15,
@@ -682,6 +1000,10 @@ class SettingsPage(Page):
                      lambda v: f"×{v:.2f}", "If a car you know drove 30 km/h shows 20, use ×1.50.")
         self._slider(c, "min_track_sec", "Minimum time on screen", 0.3, 2.0, 17,
                      lambda v: f"{v:.1f} s", "Ignores flickering detections shorter than this.")
+        self._slider(c, "min_box_frac", "Smallest vehicle to count", 0.0, 0.05, 25,
+                     lambda v: f"{v * 100:.1f}% of width",
+                     "Lower counts far-away vehicles too (default 1.2%).")
+        self._switch(c, "alert_sound", "Beep when an alert happens")
         ctk.CTkFrame(c, height=8, fg_color="transparent").pack()
 
         c = Card(sc, "Traffic study", "Used for PCU, V/C ratio and Level of Service.")
@@ -717,24 +1039,32 @@ class SettingsPage(Page):
                                                                                 padx=(6, 0))
         ctk.CTkFrame(c, height=8, fg_color="transparent").pack()
 
-        c = Card(sc, "Edge → cloud sync (preview)",
-                 "The camera sends small JSON messages, never video. They're always saved in "
-                 "edge_payloads.jsonl. Add a URL to also POST them to your server.")
+        c = Card(sc, "Cloud",
+                 "Where the AI runs and where JSON goes. More options (server, internet "
+                 "simulation, costs) are on the Cloud page.")
         c.pack(fill="x", padx=12, pady=8)
+        self._seg(c, "processing", "Process on", ["Edge", "Cloud", "Hybrid"],
+                  "Edge = this device · Cloud = upload frames · Hybrid = this device + JSON to cloud")
+        self._seg(c, "cloud_server", "Cloud server", ["Built-in", "Online", "Custom"],
+                  "Built-in runs a real server program on this PC.")
+        self._entry(c, "cloud_server_url", "Online / custom server address",
+                    "e.g. https://yourname-smart-traffic-cloud.hf.space", width=300,
+                    allow_empty=True)
+        self._entry(c, "server_port", "Built-in server port", "Change if 8765 is busy",
+                    cast=int, width=80)
         self._entry(c, "camera_name", "Camera name", "Shown in every message", width=200)
-        self._entry(c, "cloud_url", "Cloud URL (optional)", "e.g. https://your-server/api/traffic",
-                    width=300)
+        self._entry(c, "cloud_url", "Extra JSON destination (optional)",
+                    "Also POST every edge message to this URL", width=300, allow_empty=True)
         self._slider(c, "sync_interval_sec", "Send summary every", 5, 60, 11,
                      lambda v: f"{v:.0f} s")
         ctk.CTkFrame(c, height=8, fg_color="transparent").pack()
 
         c = Card(sc, "Advanced tools")
         c.pack(fill="x", padx=12, pady=(8, 20))
-        r = Row(c, "Edge vs Cloud benchmark",
-                "Measures speed, data, missed frames and monthly cost of processing on the "
-                "camera vs uploading every frame (simulated network).")
-        ghost_button(r.right, "Open benchmark", self.app.open_benchmark, width=140).pack()
-        self._switch(c, "auto_update_check", "Check for updates when the app starts")
+        r = Row(c, "Edge vs Cloud comparison & cost calculator",
+                "Real measurements on your video and monthly costs for a whole city.")
+        ghost_button(r.right, "Open Cloud page", lambda: self.app.show_page("cloud"),
+                     width=140).pack()
         r = Row(c, "Reset all settings")
         ghost_button(r.right, "Reset", self._reset, width=80).pack()
         r = Row(c, "Settings & logs folder")
@@ -771,13 +1101,15 @@ class SettingsPage(Page):
         w.pack()
         self.w[attr] = ("switch", var)
 
-    def _entry(self, parent, attr, label, hint=None, cast=str, width=160):
+    def _entry(self, parent, attr, label, hint=None, cast=str, width=160, allow_empty=False):
         r = Row(parent, label, hint)
         e = ctk.CTkEntry(r.right, width=width, height=30, font=T.font(12))
         e.pack()
 
         def commit(ev=None):
             try:
+                if cast is str and not allow_empty and not e.get().strip():
+                    return
                 v = cast(e.get().strip())
                 if cast is int and v <= 0:
                     raise ValueError
@@ -836,6 +1168,51 @@ class SettingsPage(Page):
         self.app.set_setting("output_dir", d)
         self.out_lbl.configure(text=self._short(d) or "Default")
 
+    # -- updates --
+    def check_updates(self):
+        self.upd_check.configure(state="disabled", text="Checking...")
+        self.upd_state.configure(text="Asking GitHub...", text_color=T.SUB)
+
+        def work():
+            from .. import updater
+            try:
+                self.upd_result = ("ok", updater.latest())
+            except Exception as e:
+                self.upd_result = ("err", str(e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _upd_tick(self):
+        r, self.upd_result = self.upd_result, None
+        if r:
+            self.upd_check.configure(state="normal", text="Check for updates")
+            if r[0] == "err":
+                self.upd_state.configure(text="Could not reach GitHub (no internet?)",
+                                         text_color=T.RED)
+            elif not r[1]:
+                self.upd_state.configure(text="No releases published yet", text_color=T.SUB)
+            else:
+                i = r[1]
+                self.upd_info = i
+                pub = f"  ·  released {i['published']}" if i.get("published") else ""
+                if i["newer"]:
+                    self.upd_state.configure(text=f"Version {i['version']} is available{pub}",
+                                             text_color=T.AMBER)
+                    self.upd_install.configure(state="normal")
+                else:
+                    self.upd_state.configure(text=f"You have the latest version "
+                                                  f"(newest: {i['version']}{pub}) ✓",
+                                             text_color=T.GREEN)
+                    self.upd_install.configure(state="disabled")
+                self.upd_notes.configure(state="normal")
+                self.upd_notes.delete("1.0", "end")
+                self.upd_notes.insert("end", f"{i['name']}\n\n{i['notes'] or 'No release notes.'}")
+                self.upd_notes.configure(state="disabled")
+        self.after(400, self._upd_tick)
+
+    def install_update(self):
+        if self.upd_info and self.upd_info.get("newer"):
+            self.app._on_update(self.upd_info, True, None, None)
+
     def _reset(self):
         self.app.settings = Settings()
         self.app.save_settings_now()
@@ -847,7 +1224,7 @@ class SettingsPage(Page):
 # ============================================================== FEEDBACK ====
 class FeedbackPage(Page):
     def __init__(self, master, app):
-        super().__init__(master, app, "Feedback", "Goes straight to the developer's inbox")
+        super().__init__(master, app, "Feedback", "Goes straight to the developer")
         wrap = ctk.CTkScrollableFrame(self, fg_color="transparent")
         wrap.pack(fill="both", expand=True, padx=16, pady=(0, 12))
         c = Card(wrap, "Tell me what you think",
@@ -888,6 +1265,7 @@ class FeedbackPage(Page):
         self.send_btn.pack(side="left")
         ghost_button(row, "Use my email app instead", self.mailto, width=200).pack(
             side="left", padx=10)
+        ghost_button(row, "Report on GitHub", self.github, width=140).pack(side="left")
 
     def _rate(self, n):
         self.rating = n
@@ -924,6 +1302,10 @@ class FeedbackPage(Page):
         from ..feedback import mailto_link
         webbrowser.open(mailto_link(self._data()))
 
+    def github(self):
+        from ..feedback import github_issue_link
+        webbrowser.open(github_issue_link(self._data()))
+
 
 # ================================================================= ABOUT ====
 ROADMAP = [
@@ -933,6 +1315,9 @@ ROADMAP = [
                   "classified count sheet and printable report"),
     ("Available", "Edge messages: the camera produces small JSON summaries and alerts "
                   "(and can POST them to a server)"),
+    ("Available", "Cloud processing: frames uploaded to a real server (built-in or free online) "
+                  "that runs the AI, with adjustable internet speed, delay and loss"),
+    ("Available", "Hybrid mode, measured Edge vs Cloud comparison and a city cost calculator"),
     ("Planned", "City-wide sync: messages from every junction combined into one live traffic "
                 "map and congestion dashboard"),
     ("Planned", "Instant alerts to traffic police for overspeeding, wrong-way and red-light "
@@ -985,8 +1370,8 @@ class AboutPage(Page):
         line.pack(anchor="w")
         ctk.CTkLabel(line, text=APP_NAME, font=T.font(26, "bold")).pack(side="left")
         Pill(line, "IN DEVELOPMENT").pack(side="left", padx=12, pady=(6, 0))
-        ctk.CTkLabel(col, text=f"Version {__version__}  ·  AI traffic analysis that runs on "
-                               "the camera, not in the cloud", font=T.font(13),
+        ctk.CTkLabel(col, text=f"Version {__version__}  ·  AI traffic analysis on the edge, "
+                               "in the cloud, or both", font=T.font(13),
                      text_color=T.SUB, anchor="w").pack(anchor="w", pady=(4, 0))
         ctk.CTkLabel(col, text="This app is still in development. Features marked “Planned” "
                                "below are coming in future versions.",
@@ -1063,7 +1448,7 @@ class AboutPage(Page):
         g.pack(fill="x", padx=18, pady=(0, 16))
         for i, (k, d) in enumerate([("Ctrl + O", "Open a video"), ("F5", "Start"),
                                     ("Space", "Pause / resume"), ("Esc", "Stop and save"),
-                                    ("Ctrl + 1…5", "Switch pages"),
+                                    ("Ctrl + 1…7", "Switch pages"),
                                     ("Click video", "Place the counting line")]):
             ctk.CTkLabel(g, text=k, font=T.font(12, "bold", mono=True), text_color=T.AMBER,
                          anchor="w", width=120).grid(row=i // 2, column=(i % 2) * 2, sticky="w",

@@ -272,6 +272,8 @@ class DataTable(ctk.CTkFrame):
                              stretch=True)
         self._rows = rows
         self._alert_col = alert_col
+        if getattr(self, "auto_height", False):
+            self.tree.configure(height=max(1, min(len(rows), 30)))
         self._fill()
 
     def _fill(self):
@@ -312,3 +314,111 @@ class Row(ctk.CTkFrame):
         self.right = ctk.CTkFrame(self, fg_color="transparent")
         self.right.grid(row=0, column=1, sticky="e", padx=(16, 0))
         self.pack(fill="x", padx=18, pady=7)
+
+
+# --------------------------------------------------------- system monitor ----
+class SysMonitor(ctk.CTkFrame):
+    """Tiny CPU / RAM / GPU / network meters for the status bar.
+    Readings are taken in a background thread once a second."""
+
+    def __init__(self, master):
+        super().__init__(master, fg_color="transparent")
+        self.vals = {}
+        self.meters = {}
+        for key in ("CPU", "RAM", "GPU", "NET"):
+            box = ctk.CTkFrame(self, fg_color="transparent")
+            box.pack(side="left", padx=(0, 12))
+            lbl = ctk.CTkLabel(box, text=f"{key} –", font=T.font(10, mono=True),
+                               text_color=T.MUTED, anchor="w")
+            lbl.pack(side="top", anchor="w")
+            bar = ctk.CTkProgressBar(box, width=64, height=4, corner_radius=2)
+            bar.set(0)
+            bar.pack(side="top", anchor="w")
+            self.meters[key] = (lbl, bar, box)
+        self._net_prev = None
+        self._gpu = None
+        self._stop = False
+        import threading
+        threading.Thread(target=self._sample_loop, daemon=True).start()
+        self.after(1000, self._refresh)
+
+    def _init_gpu(self):
+        try:
+            import pynvml
+            pynvml.nvmlInit()
+            self._gpu = (pynvml, pynvml.nvmlDeviceGetHandleByIndex(0))
+        except Exception:
+            self._gpu = False
+
+    def _link_mbps(self, psutil):
+        best = 0
+        try:
+            for name, st in psutil.net_if_stats().items():
+                if st.isup and st.speed and "loopback" not in name.lower() and name != "lo":
+                    best = max(best, st.speed)
+        except Exception:
+            pass
+        return best or 100
+
+    def _sample_loop(self):
+        try:
+            import psutil
+        except Exception:
+            return
+        self._init_gpu()
+        psutil.cpu_percent(None)
+        link = self._link_mbps(psutil)
+        n = 0
+        while not self._stop:
+            time.sleep(1.0)
+            n += 1
+            if n % 30 == 0:
+                link = self._link_mbps(psutil)
+            v = {"CPU": psutil.cpu_percent(None), "RAM": psutil.virtual_memory().percent}
+            try:
+                io = psutil.net_io_counters()
+                now = (time.time(), io.bytes_sent, io.bytes_recv)
+                if self._net_prev:
+                    dt = max(now[0] - self._net_prev[0], 1e-3)
+                    up = (now[1] - self._net_prev[1]) / dt
+                    down = (now[2] - self._net_prev[2]) / dt
+                    v["NET"] = min(100.0, (up + down) * 8 / (link * 1e6) * 100)
+                    v["NET_up"], v["NET_down"] = up, down
+                self._net_prev = now
+            except Exception:
+                pass
+            if self._gpu:
+                try:
+                    nv, h = self._gpu
+                    v["GPU"] = float(nv.nvmlDeviceGetUtilizationRates(h).gpu)
+                except Exception:
+                    pass
+            self.vals = v
+
+    @staticmethod
+    def _rate(b):
+        return f"{b / 1e6:.1f}M" if b >= 1e6 else f"{b / 1e3:.0f}K"
+
+    def _refresh(self):
+        if not self.winfo_exists():
+            return
+        v = self.vals
+        for key, (lbl, bar, box) in self.meters.items():
+            if key == "GPU" and self._gpu is False:
+                box.pack_forget()
+                continue
+            if key not in v:
+                continue
+            pct = v[key]
+            text = f"{key} {pct:3.0f}%"
+            if key == "NET":
+                text = f"NET {pct:.0f}%  ↑{self._rate(v.get('NET_up', 0))} ↓{self._rate(v.get('NET_down', 0))}"
+            color = T.RED if pct >= 90 else T.AMBER if pct >= 70 else T.SUB
+            lbl.configure(text=text, text_color=color)
+            bar.set(max(0.0, min(1.0, pct / 100)))
+            bar.configure(progress_color=T.RED if pct >= 90 else T.AMBER)
+        self.after(1000, self._refresh)
+
+    def destroy(self):
+        self._stop = True
+        super().destroy()

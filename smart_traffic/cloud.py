@@ -18,7 +18,7 @@ from . import __version__
 
 
 class CloudSync:
-    def __init__(self, output_dir, camera_name="Camera 1", url="", warn=None):
+    def __init__(self, output_dir, camera_name="Camera 1", url="", warn=None, key=""):
         self.path = os.path.join(output_dir, "edge_payloads.jsonl")
         self.camera = camera_name or "Camera 1"
         self.url = (url or "").strip()
@@ -26,6 +26,8 @@ class CloudSync:
         self.sent = 0
         self.bytes = 0
         self.failed = 0
+        self.delivered = 0
+        self.key = key or ""
         self._q = queue.Queue(maxsize=500)
         self._stop = False
         self._worker = None
@@ -58,9 +60,13 @@ class CloudSync:
             except queue.Empty:
                 continue
             try:
+                headers = {"Content-Type": "application/json"}
+                if self.key:
+                    headers["X-Key"] = self.key
                 req = urllib.request.Request(self.url, data=line.encode(), method="POST",
-                                             headers={"Content-Type": "application/json"})
+                                             headers=headers)
                 urllib.request.urlopen(req, timeout=5).read()
+                self.delivered += 1
                 warned = False
             except Exception as e:
                 self.failed += 1

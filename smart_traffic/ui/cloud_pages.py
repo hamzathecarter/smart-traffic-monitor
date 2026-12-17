@@ -340,8 +340,9 @@ class CloudPage(ctk.CTkFrame):
                 self.server_state = ("ok", info)
                 self.app.post(("call", lambda: done(True)))
             except Exception as e:
-                self.server_state = ("err", str(e))
-                self.app.post(("call", lambda: done(False, str(e))))
+                msg = str(e)
+                self.server_state = ("err", msg)
+                self.app.post(("call", lambda: done(False, msg)))
         threading.Thread(target=work, daemon=True).start()
 
     def check(self):
@@ -464,9 +465,10 @@ class CloudPage(ctk.CTkFrame):
 
     def _open_cmp(self):
         if self.last_cmp and self.last_cmp.get("folder"):
-            self.app.pages["results"].load(self.last_cmp["folder"])
-            self.app.pages["results"].tabs.set("Edge vs Cloud")
-            self.app.show_page("results")
+            rp = self.app.pages["results_detail"]
+            rp.load(self.last_cmp["folder"])
+            self.app.show_page("results_detail")
+            self.after(150, lambda: rp.tabs.set("Edge vs Cloud"))
 
     # ---------------------------------------------------------- loop --
     def _tick(self):
@@ -825,7 +827,7 @@ class LearnPage(ctk.CTkFrame):
         ctk.CTkLabel(self.measured_empty, text="No comparison yet.", font=T.font(12),
                      text_color=T.SUB).pack(side="left")
         ghost_button(self.measured_empty, "Run one on the Cloud page",
-                     lambda: app.show_page("cloud"), width=200).pack(side="left", padx=10)
+                     lambda: app.show_page("cloud_lab"), width=200).pack(side="left", padx=10)
         self.measured_empty.pack(anchor="w", padx=18, pady=(0, 16))
 
         ia = Card(wrap, "Try each one in this app")

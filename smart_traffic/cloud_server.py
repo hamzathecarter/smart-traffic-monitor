@@ -83,7 +83,19 @@ def _device():
     return "cpu", "CPU"
 
 
+def _no_tracking():
+    try:                                    # YOLO library: no anonymous usage statistics
+        from ultralytics.utils import SETTINGS
+        if SETTINGS.get("sync", True):
+            SETTINGS.update({"sync": False})
+        from ultralytics.utils import events as _ev
+        _ev.events.enabled = False
+    except Exception:
+        pass
+
+
 def get_session(sid, camera):
+    _no_tracking()
     from ultralytics import YOLO
     with SESS_LOCK:
         s = SESSIONS.get(sid)
@@ -321,6 +333,7 @@ def main(argv=None):
     def warm():                                   # load the AI once so the first frame is fast
         try:
             import numpy as np
+            _no_tracking()
             from ultralytics import YOLO
             _, STATE["device"] = _device()
             YOLO(STATE["model"]).predict(np.zeros((320, 320, 3), np.uint8), verbose=False)

@@ -143,6 +143,9 @@ def install_patch(info, progress=None):
             src = os.path.join(here, "yolov8n.pt")
             if os.path.exists(src):
                 shutil.copy2(src, model)
+        models_new, models_old = os.path.join(pending, "models"), os.path.join(here, "models")
+        if not os.path.isdir(models_new) and os.path.isdir(models_old):
+            shutil.copytree(models_old, models_new)
         vendor_new = os.path.join(pending, "vendor")
         vendor_old = os.path.join(here, "vendor")
         if not os.path.isdir(vendor_new) and os.path.isdir(vendor_old):

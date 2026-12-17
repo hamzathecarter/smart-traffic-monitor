@@ -1,10 +1,96 @@
 """Video sources: files, webcams and live CCTV streams (RTSP / HTTP)."""
 
 import os
+import subprocess
 import threading
 import time
 
-import cv2
+# RTSP over TCP is far more reliable than UDP on Wi-Fi and through routers; give up after 8 s
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|stimeout;8000000")
+
+import cv2  # noqa: E402
+
+CAMERA_HELP = (
+    "No picture from the laptop camera. Things to check:\n"
+    "1. Windows Settings > Privacy & security > Camera: turn ON 'Camera access' and "
+    "'Let desktop apps access your camera'.\n"
+    "2. Close other apps that use the camera (Zoom, Teams, WhatsApp, the Camera app).\n"
+    "3. Some laptops have a camera switch or an F-key (with a camera icon) - make sure it is on.\n"
+    "4. Press 'Find cameras' again and pick another camera from the list.")
+STREAM_HELP = (
+    "Could not connect to the CCTV camera. Check:\n"
+    "1. This PC and the camera/DVR are on the same network (same Wi-Fi or router).\n"
+    "2. The IP address, port (usually 554), username and password are right.\n"
+    "3. RTSP is turned ON in the camera/DVR settings (some brands have it off by default).\n"
+    "4. Try the 'Sub stream' - it is smaller and works on slow networks.")
+
+
+def _backends():
+    if os.name == "nt":
+        return [cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY]
+    return [cv2.CAP_ANY]
+
+
+def open_camera(index, want_hd=True):
+    """Open a local camera, trying every Windows camera system until one gives a picture."""
+    last = None
+    for api in _backends():
+        try:
+            cap = cv2.VideoCapture(int(index), api)
+            if not cap.isOpened():
+                cap.release()
+                continue
+            if want_hd:
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+            ok = False
+            for _ in range(15):                       # some cameras need a few frames to wake
+                ok, frame = cap.read()
+                if ok and frame is not None and frame.size:
+                    break
+                time.sleep(0.05)
+            if ok:
+                return cap
+            cap.release()
+        except Exception as e:
+            last = e
+    raise IOError(CAMERA_HELP if last is None else f"{CAMERA_HELP}\n\n({last})")
+
+
+def camera_names():
+    """Names of the cameras Windows knows about (in DirectShow order, usually)."""
+    if os.name != "nt":
+        return []
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_PnPEntity | Where-Object { $_.PNPClass -eq 'Camera' -or "
+             "$_.PNPClass -eq 'Image' } | Select-Object -ExpandProperty Name"],
+            capture_output=True, text=True, timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return [n.strip() for n in out.stdout.splitlines() if n.strip()]
+    except Exception:
+        return []
+
+
+def find_cameras(max_index=5):
+    """[(index, name)] of cameras that really give a picture."""
+    names = camera_names()
+    found = []
+    misses = 0
+    for i in range(max_index):
+        try:
+            cap = open_camera(i, want_hd=False)
+            cap.release()
+            name = names[i] if i < len(names) else f"Camera {i}"
+            found.append((i, name))
+            misses = 0
+        except Exception:
+            misses += 1
+            if misses >= 2 and i >= 1:
+                break
+    return found
 
 
 def describe_source(source):
@@ -63,8 +149,13 @@ class FrameSource:
             self._wait_first_frame()
 
     def _open(self):
-        if isinstance(self.source, int) and os.name == "nt":
-            cap = cv2.VideoCapture(self.source, cv2.CAP_DSHOW)   # faster on Windows
+        if isinstance(self.source, int):
+            cap = open_camera(self.source)
+        elif "://" in str(self.source):
+            cap = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG)
+            if not cap.isOpened():
+                cap.release()
+                raise IOError(f"{_open_error(self.source)}\n\n{STREAM_HELP}")
         else:
             cap = cv2.VideoCapture(self.source)
         if self.live:
@@ -82,8 +173,9 @@ class FrameSource:
                     self.width, self.height = w, h
                     return
             time.sleep(0.05)
-        kind = "camera" if isinstance(self.source, int) else "stream"
-        raise IOError(f"No picture from {kind}: {describe_source(self.source)}")
+        if isinstance(self.source, int):
+            raise IOError(CAMERA_HELP)
+        raise IOError(f"No picture from {describe_source(self.source)}\n\n{STREAM_HELP}")
 
     def _grab_loop(self):
         failures = 0

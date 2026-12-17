@@ -24,7 +24,8 @@ from .widgets import (Card, DataTable, ImageView, Kpi, Pill, Row, danger_button,
 
 VIDEO_TYPES = [("Video files", "*.mp4 *.avi *.mov *.mkv *.m4v *.wmv *.webm"),
                ("All files", "*.*")]
-MODES = ["Video file", "Camera", "CCTV / stream"]
+MODES = ["Video file", "Laptop camera", "CCTV camera"]
+OLD_MODES = {"Camera": "Laptop camera", "CCTV / stream": "CCTV camera"}
 
 
 def open_path(path):
@@ -68,7 +69,7 @@ class Page(ctk.CTkFrame):
 # =============================================================== ANALYZE ====
 class AnalyzePage(Page):
     def __init__(self, master, app):
-        super().__init__(master, app, "Analyze", "Video files, webcams and live CCTV")
+        super().__init__(master, app, "Home", "Count traffic from a video, your laptop camera or CCTV")
         self.source = None
         self.preview = None
         self.analyzer = None
@@ -88,12 +89,35 @@ class AnalyzePage(Page):
                                            font=T.font(12), height=34)
         self.mode.set(MODES[0])
         self.mode.pack(side="left")
-        self.entry = ctk.CTkEntry(inner, height=34, font=T.font(12),
+        # one of three source panels is shown, depending on the mode
+        self.src_box = ctk.CTkFrame(inner, fg_color="transparent")
+        self.src_box.pack(side="left", fill="x", expand=True, padx=10)
+        self.file_row = ctk.CTkFrame(self.src_box, fg_color="transparent")
+        self.entry = ctk.CTkEntry(self.file_row, height=34, font=T.font(12),
                                   placeholder_text="Choose a traffic video...")
-        self.entry.pack(side="left", fill="x", expand=True, padx=10)
+        self.entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.entry.bind("<Return>", lambda e: self.use_entry())
-        self.browse_btn = ghost_button(inner, "Browse", self.browse, width=86)
+        self.browse_btn = ghost_button(self.file_row, "Browse", self.browse, width=86)
         self.browse_btn.pack(side="left")
+        self.cam_row = ctk.CTkFrame(self.src_box, fg_color="transparent")
+        self.cam_menu = ctk.CTkOptionMenu(self.cam_row, values=["Press 'Find cameras'"],
+                                          height=34, font=T.font(12), dynamic_resizing=False,
+                                          command=lambda v: self.use_entry())
+        self.cam_menu.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.find_btn = ghost_button(self.cam_row, "Find cameras", self.find_cameras, width=120)
+        self.find_btn.pack(side="left")
+        self._cam_map = {}
+        self.cctv_row = ctk.CTkFrame(self.src_box, fg_color="transparent")
+        self.cctv_menu = ctk.CTkOptionMenu(self.cctv_row, values=["No CCTV camera added yet"],
+                                           height=34, font=T.font(12), dynamic_resizing=False,
+                                           command=lambda v: self.use_entry())
+        self.cctv_menu.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.add_cctv_btn = primary_button(self.cctv_row, "+  Add CCTV camera", self.add_cctv,
+                                           width=150)
+        self.add_cctv_btn.pack(side="left")
+        self.edit_cctv_btn = ghost_button(self.cctv_row, "Edit", self.edit_cctv, width=60)
+        self.edit_cctv_btn.pack(side="left", padx=(8, 0))
+        self.file_row.pack(fill="x")
         self.recent_menu = ctk.CTkOptionMenu(inner, values=["Recent"], width=110, height=34,
                                              command=self._pick_recent, font=T.font(12))
         self.recent_menu.set("Recent")
@@ -132,15 +156,32 @@ class AnalyzePage(Page):
         self.k = {}
         specs = [("counted", "Counted", None), ("flow", "Flow", None),
                  ("forward", "Forward", T.BLUE), ("backward", "Backward", T.ORANGE),
-                 ("speed", "Avg speed", None), ("alerts", "Alerts", T.RED)]
+                 ("speed", "Avg speed", None), ("alerts", "Alerts", T.RED),
+                 ("people", "Pedestrians", T.TEAL), ("animals", "Animals", T.YELLOW)]
         for i, (key, title, color) in enumerate(specs):
             k = Kpi(grid, title, color=color)
             k.grid(row=i // 2, column=i % 2, sticky="ew", padx=(0 if i % 2 == 0 else 5,
                                                                  5 if i % 2 == 0 else 0), pady=5)
             self.k[key] = k
 
+        live = Card(side, title="Live details")
+        live.pack(fill="x", pady=(8, 0))
+        crow = ctk.CTkFrame(live, fg_color="transparent")
+        crow.pack(fill="x", padx=18, pady=(0, 6))
+        ctk.CTkLabel(crow, text="Congestion", font=T.font(12), anchor="w").pack(side="left")
+        self.cong = ctk.CTkLabel(crow, text="  –  ", font=T.font(11, "bold"), corner_radius=10,
+                                 fg_color=T.CARD_HI, height=22)
+        self.cong.pack(side="right")
+        self.types_lbl = ctk.CTkLabel(live, text="Vehicle types appear here.", font=T.font(11),
+                                      text_color=T.SUB, anchor="w", justify="left",
+                                      wraplength=270)
+        self.types_lbl.pack(fill="x", padx=18, pady=(0, 4))
+        self.colors_lbl = ctk.CTkLabel(live, text="", font=T.font(11), text_color=T.SUB,
+                                       anchor="w", justify="left", wraplength=270)
+        self.colors_lbl.pack(fill="x", padx=18, pady=(0, 14))
+
         q = Card(side, title="Quick controls")
-        q.pack(fill="x", pady=(8, 0))
+        q.pack(fill="x", pady=(12, 0))
         self.proc = ctk.CTkSegmentedButton(q, values=["Edge", "Cloud", "Hybrid"],
                                            command=self._proc_changed, font=T.font(12))
         self._labeled(q, "Process on", self.proc)
@@ -163,7 +204,13 @@ class AnalyzePage(Page):
         self.wrong = ctk.CTkSegmentedButton(q, values=["Off", "Forward", "Backward"],
                                             command=self._wrong_changed, font=T.font(12))
         self._labeled(q, "Wrong-way alert", None)
-        self.wrong.pack(fill="x", padx=18, pady=(2, 16))
+        self.wrong.pack(fill="x", padx=18, pady=(2, 8))
+        crow = ctk.CTkFrame(q, fg_color="transparent")
+        crow.pack(fill="x", padx=18, pady=(4, 16))
+        self.cal_btn = ghost_button(crow, "Calibrate camera", self.calibrate, width=140)
+        self.cal_btn.pack(side="left")
+        self.cal_lbl = ctk.CTkLabel(crow, text="", font=T.font(11), text_color=T.SUB, anchor="w")
+        self.cal_lbl.pack(side="left", padx=8)
 
         log = Card(side, title="Activity")
         log.pack(fill="both", expand=True, pady=(12, 0))
@@ -195,6 +242,10 @@ class AnalyzePage(Page):
                                  f"{s.speed_limit_kmh:.0f} km/h")
         self.wrong.set(s.wrong_way)
         self.proc.set(s.processing)
+        cal = s.calibration or {}
+        self.cal_lbl.configure(text=(f"On · {cal.get('width_m')} x {cal.get('length_m')} m"
+                                     if cal.get("enabled") and cal.get("points") else "Off (estimates)"),
+                               text_color=T.GREEN if cal.get("enabled") and cal.get("points") else T.SUB)
         self.proc_hint.configure(text={
             "Edge": "AI on this device (fastest, private).",
             "Cloud": "Frames uploaded to the cloud server, AI runs there. See the Cloud page.",
@@ -226,6 +277,17 @@ class AnalyzePage(Page):
         self.app.set_setting("processing", v)
         self.refresh_controls()
 
+    def calibrate(self):
+        frame = self.latest.frame if (self.latest is not None and self.busy) else self.preview
+        if frame is None and self.latest is not None:
+            frame = self.latest.frame
+        if frame is None:
+            self.app.toast("Open a video (or start the camera) first - calibration needs a picture "
+                           "of the road.", "info")
+            return
+        from .v1_pages import CalibrationDialog
+        CalibrationDialog(self.app, frame)
+
     def snapshot(self):
         frame = self.latest.frame if self.latest is not None else self.preview
         if frame is None:
@@ -252,15 +314,77 @@ class AnalyzePage(Page):
 
     # -- source selection --
     def _mode_changed(self, mode):
+        mode = OLD_MODES.get(mode, mode)
         self.entry.delete(0, "end")
-        self.browse_btn.configure(state="normal" if mode == MODES[0] else "disabled")
-        ph = {"Video file": "Choose a traffic video...",
-              "Camera": "Camera number, e.g. 0 for the built-in webcam",
-              "CCTV / stream": "rtsp://user:pass@192.168.1.64:554/stream1  or  http://.../video"}
-        self.entry.configure(placeholder_text=ph[mode])
-        if mode == "Camera":
-            self.entry.insert(0, "0")
+        for row in (self.file_row, self.cam_row, self.cctv_row):
+            row.pack_forget()
+        {"Video file": self.file_row, "Laptop camera": self.cam_row,
+         "CCTV camera": self.cctv_row}[mode].pack(fill="x")
+        if mode == "Laptop camera" and not self._cam_map:
+            self.find_cameras()
+        if mode == "CCTV camera":
+            self.refresh_cctv()
         self.app.focus()
+
+    # -- laptop cameras --
+    def find_cameras(self):
+        if self.busy:
+            return
+        self.find_btn.configure(state="disabled", text="Searching...")
+        self.cam_menu.configure(values=["Looking for cameras..."])
+        self.cam_menu.set("Looking for cameras...")
+
+        def work():
+            from ..sources import find_cameras
+            try:
+                found = find_cameras()
+            except Exception:
+                found = []
+            self.app.post(("call", lambda: self._cameras_found(found)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _cameras_found(self, found):
+        self.find_btn.configure(state="normal", text="Find cameras")
+        self._cam_map = {f"{name}  (#{i})": i for i, name in found}
+        if not found:
+            self.cam_menu.configure(values=["No camera found"])
+            self.cam_menu.set("No camera found")
+            from ..sources import CAMERA_HELP
+            from ..errors import show_error
+            show_error("No working camera was found on this computer.", CAMERA_HELP,
+                       parent=self.app)
+            return
+        self.cam_menu.configure(values=list(self._cam_map))
+        self.cam_menu.set(list(self._cam_map)[0])
+        self.app.toast(f"{len(found)} camera(s) found.", "success")
+        if self.mode.get() == "Laptop camera":
+            self.use_entry()
+
+    # -- CCTV cameras --
+    def refresh_cctv(self, select=None):
+        from .. import cctv
+        names = [c["name"] for c in cctv.saved()]
+        self.cctv_menu.configure(values=names or ["No CCTV camera added yet"])
+        self.cctv_menu.set(select if select in names else (names[0] if names else
+                                                           "No CCTV camera added yet"))
+        self.edit_cctv_btn.configure(state="normal" if names else "disabled")
+
+    def add_cctv(self):
+        from .v1_pages import CctvDialog
+        CctvDialog(self.app, on_save=self._cctv_saved)
+
+    def edit_cctv(self):
+        from .. import cctv
+        from .v1_pages import CctvDialog
+        cam = next((c for c in cctv.saved() if c["name"] == self.cctv_menu.get()), None)
+        if cam:
+            CctvDialog(self.app, cam=cam, on_save=self._cctv_saved)
+
+    def _cctv_saved(self, name):
+        self.mode.set("CCTV camera")
+        self._mode_changed("CCTV camera")
+        self.refresh_cctv(select=name)
+        self.use_entry()
 
     def browse(self):
         if self.busy:
@@ -273,20 +397,32 @@ class AnalyzePage(Page):
             self.use_entry()
 
     def use_entry(self):
-        value = self.entry.get().strip().strip('"')
-        if not value:
-            self.app.toast("Enter a video path, camera number or stream URL first.", "warning")
-            return False
         mode = self.mode.get()
-        if mode == "Video file" and not os.path.exists(value):
-            self.app.toast("That video file was not found.", "error")
-            return False
-        if mode == "Camera" and not value.isdigit():
-            self.app.toast("Camera must be a number (0 = built-in webcam).", "warning")
-            return False
-        if mode == "CCTV / stream" and "://" not in value:
-            self.app.toast("Stream links start with rtsp://, http:// or https://", "warning")
-            return False
+        recent_value = None
+        if mode == "Laptop camera":
+            idx = self._cam_map.get(self.cam_menu.get())
+            if idx is None:
+                self.app.toast("Press 'Find cameras' and pick your camera first.", "warning")
+                return False
+            value = str(idx)
+            recent_value = value
+        elif mode == "CCTV camera":
+            from .. import cctv
+            cam = next((c for c in cctv.saved() if c["name"] == self.cctv_menu.get()), None)
+            if cam is None:
+                self.app.toast("Add your CCTV camera first (+ Add CCTV camera).", "warning")
+                return False
+            value = cctv.camera_url(cam)
+            recent_value = "cam:" + cam["name"]
+        else:
+            value = self.entry.get().strip().strip('"')
+            if not value:
+                self.app.toast("Choose a traffic video first (Browse).", "warning")
+                return False
+            if not os.path.exists(value):
+                self.app.toast("That video file was not found.", "error")
+                return False
+            recent_value = value
         self.source = value
         self.preview = None
         if mode == "Video file":
@@ -303,23 +439,34 @@ class AnalyzePage(Page):
             self._draw_preview()
         else:
             self.view.clear()
-            self.view.empty_text = (f"Live source ready:  {describe_source(value)}\n\n"
-                                    "Press Start to connect.")
+            from ..cctv import hide_password
+            label = self.cam_menu.get() if mode == "Laptop camera" else self.cctv_menu.get()
+            self.view.empty_text = (f"Ready:  {label}\n\nPress Start to connect.")
             self.view._render()
-            self.app.status(f"Live source: {describe_source(value)}")
+            self.app.status(f"Live source: {label}  ·  {hide_password(describe_source(value))}"
+                            if mode == "CCTV camera" else f"Live source: {label}")
         self.start_btn.configure(state="normal")
-        self.app.add_recent(mode, value)
+        self.app.add_recent(mode, recent_value)
         self.refresh_recent()
         return True
 
     def load_path(self, path):
         self.mode.set(MODES[0])
         self._mode_changed(MODES[0])
+        self._mode_changed(MODES[0])
         self.entry.insert(0, path)
         self.use_entry()
 
     def refresh_recent(self):
-        items = [f"{m}: {describe_source(v)}" for m, v in self.app.recent]
+        def show(m, v):
+            m = OLD_MODES.get(m, m)
+            if str(v).startswith("cam:"):
+                return f"CCTV: {v[4:]}"
+            if m == "Laptop camera":
+                return f"Laptop camera #{v}"
+            from ..cctv import hide_password
+            return f"{m}: {hide_password(describe_source(v))}"
+        items = [show(m, v) for m, v in self.app.recent]
         self._recent_map = dict(zip(items, self.app.recent))
         self.recent_menu.configure(values=items or ["Nothing yet"])
         self.recent_menu.set("Recent")
@@ -330,10 +477,29 @@ class AnalyzePage(Page):
         if not item or self.busy:
             return
         mode, value = item
-        self.mode.set(mode)
-        self._mode_changed(mode)
-        self.entry.delete(0, "end")
-        self.entry.insert(0, value)
+        mode = OLD_MODES.get(mode, mode)
+        if str(value).startswith("cam:"):
+            self.mode.set("CCTV camera")
+            self._mode_changed("CCTV camera")
+            self.refresh_cctv(select=value[4:])
+        elif mode == "Laptop camera":
+            self.mode.set(mode)
+            self._mode_changed(mode)
+            match = [k for k, i in self._cam_map.items() if str(i) == str(value)]
+            if match:
+                self.cam_menu.set(match[0])
+            else:
+                return
+        elif "://" in str(value):
+            self.app.toast("Old stream links are not kept - add the camera with "
+                           "'+ Add CCTV camera'.", "info")
+            self.mode.set("CCTV camera")
+            self._mode_changed("CCTV camera")
+            return
+        else:
+            self.mode.set("Video file")
+            self._mode_changed("Video file")
+            self.entry.insert(0, value)
         self.use_entry()
 
     def _draw_preview(self):
@@ -375,7 +541,8 @@ class AnalyzePage(Page):
         self.paused = False
         self.events = []
         self._clear_log()
-        self._log("info", 0, f"Started: {self.analyzer.name}")
+        from ..cctv import hide_password
+        self._log("info", 0, f"Started: {hide_password(self.analyzer.name)}")
         for k in self.k.values():
             k.set("–", "")
         self.start_btn.configure(state="disabled")
@@ -459,7 +626,19 @@ class AnalyzePage(Page):
                 self.k["forward"].set(str(st["forward"]), "crossed line")
                 self.k["backward"].set(str(st["backward"]), "crossed line")
                 self.k["speed"].set(f"{st['avg_speed']:.0f}", "km/h (est.)")
-                self.k["alerts"].set(str(st["alerts"]), "speed / wrong way")
+                self.k["alerts"].set(str(st["alerts"]), "speed · wrong way · animal")
+                self.k["people"].set(str(st.get("pedestrians", 0)), "seen")
+                self.k["animals"].set(str(st.get("animals", 0)), "on the road")
+                cg = st.get("congestion", "Free flow")
+                self.cong.configure(text=f"  {cg}  ", text_color="#111111" if cg != "Jammed" else "#ffffff",
+                                    fg_color=T.CONGESTION_COLORS.get(cg, T.CARD_HI))
+                bt = st.get("by_type") or {}
+                self.types_lbl.configure(text="Counted: " + ("  ·  ".join(
+                    f"{n} {t}{'s' if n != 1 else ''}" for t, n in bt.items()) or "none yet"))
+                cl = st.get("colors") or {}
+                tot = sum(cl.values())
+                self.colors_lbl.configure(text=("Colours: " + "  ·  ".join(
+                    f"{c} {n * 100 // tot}%" for c, n in list(cl.items())[:5])) if tot else "")
                 frames = f"{up.index + 1}/{up.total}" if up.total else f"{up.index + 1}"
                 if st.get("net"):
                     n = st["net"]
@@ -647,7 +826,7 @@ class ResultsPage(Page):
         self.ec_chart = ImageView(ec, "", bg=T.CARD)
         self.ec_chart.grid(row=2, column=0, sticky="nsew", pady=(8, 0))
         ghost_button(ec, "⇄  Run a new Edge vs Cloud comparison",
-                     lambda: self.app.show_page("cloud"), width=260).grid(row=3, column=0,
+                     lambda: self.app.show_page("cloud_lab"), width=260).grid(row=3, column=0,
                                                                          sticky="w", pady=(8, 0))
         self.after(800, self._tick)
 
@@ -968,14 +1147,19 @@ class SettingsPage(Page):
 
         c = Card(sc, "Detection", "Choose speed vs accuracy for your computer.")
         c.pack(fill="x", padx=12, pady=8)
-        self._seg(c, "model_size", "AI model", list(MODEL_SIZES),
-                  "Fast runs on any laptop. Balanced/Accurate download once (22-52 MB).")
+        self._seg(c, "ai_model", "AI model", ["YOLOv8", "YOLO11"],
+                  "YOLO11 is newer and a little more accurate at the same speed. YOLOv8 is the "
+                  "classic model the app used before.")
+        self._seg(c, "model_size", "Model size", list(MODEL_SIZES),
+                  "Fast runs on any laptop and on graphics cards. Balanced/Accurate download once "
+                  "(22-52 MB) and run on the CPU or Intel chips.")
         self._seg(c, "image_size", "Detail level", ["480", "640", "960", "1280"],
                   "Higher finds small, far-away vehicles: 960 finds ~20% more than 640, 1280 "
                   "~30% more, but each step is about 2× slower. 640 for slow laptops.", cast=int)
-        self._seg(c, "device", "Processor", ["Auto", "CPU", "Intel GPU", "Intel NPU", "NVIDIA"],
-                  "Auto picks the fastest chip (use 'Test speed' once). Intel chips run through "
-                  "Intel OpenVINO - much faster than plain CPU.")
+        self._seg(c, "device", "Processor", ["Auto", "CPU", "Intel GPU", "Intel NPU",
+                                              "NVIDIA GPU", "AMD GPU"],
+                  "Auto picks the fastest chip (press 'Test speed' once). NVIDIA and AMD graphics "
+                  "cards run through DirectML, Intel chips through OpenVINO.")
         r = Row(c, "Your hardware", "")
         self.hw_lbl = ctk.CTkLabel(r.right, text="Detecting...", font=T.font(11),
                                    text_color=T.SUB, wraplength=520, justify="right")
@@ -997,6 +1181,10 @@ class SettingsPage(Page):
                                  font=T.font(12), command=self._classes_changed)
             cb.pack(side="left", padx=(10, 0))
             self.class_vars[cid] = var
+        self._switch(c, "detect_people_animals", "Also count pedestrians and animals",
+                     "People, cows, dogs, horses, sheep and cats - counted separately from vehicles, "
+                     "with an alert when an animal is on the road.")
+        self._switch(c, "detect_colors", "Name the colour of each vehicle")
         ctk.CTkFrame(c, height=8, fg_color="transparent").pack()
 
         c = Card(sc, "Counting & alerts")
@@ -1053,8 +1241,7 @@ class SettingsPage(Page):
         ctk.CTkFrame(c, height=8, fg_color="transparent").pack()
 
         c = Card(sc, "Cloud",
-                 "Where the AI runs and where JSON goes. More options (server, internet "
-                 "simulation, costs) are on the Cloud page.")
+                 "Where the AI runs and where JSON goes. The Cloud page has the connect button.")
         c.pack(fill="x", padx=12, pady=8)
         self._seg(c, "processing", "Process on", ["Edge", "Cloud", "Hybrid"],
                   "Edge = this device · Cloud = upload frames · Hybrid = this device + JSON to cloud")
@@ -1074,10 +1261,6 @@ class SettingsPage(Page):
 
         c = Card(sc, "Advanced tools")
         c.pack(fill="x", padx=12, pady=(8, 20))
-        r = Row(c, "Edge vs Cloud comparison & cost calculator",
-                "Real measurements on your video and monthly costs for a whole city.")
-        ghost_button(r.right, "Open Cloud page", lambda: self.app.show_page("cloud"),
-                     width=140).pack()
         r = Row(c, "Reset all settings")
         ghost_button(r.right, "Reset", self._reset, width=80).pack()
         r = Row(c, "Settings & logs folder")
@@ -1205,7 +1388,7 @@ class SettingsPage(Page):
             from ..accel import speed_test
             f = frame if frame is not None else np.full((1080, 1920, 3), 90, np.uint8)
             try:
-                res = speed_test(f, imgsz=int(s.image_size), size=s.model_size,
+                res = speed_test(f, imgsz=int(s.image_size), size=s.model_size, family=s.ai_model,
                                  progress=lambda m: setattr(self, "speed_result", ("prog", m)))
                 self.speed_result = ("done", res)
             except Exception as e:
@@ -1382,29 +1565,26 @@ class FeedbackPage(Page):
 
 # ================================================================= ABOUT ====
 ROADMAP = [
-    ("Available", "Vehicle detection & tracking in videos, webcams and live CCTV streams"),
-    ("Available", "Speed, direction, line counting, overspeed and wrong-way alerts"),
-    ("Available", "Traffic study: veh/h, PCU/h, V/C ratio, Level of Service, density, "
-                  "classified count sheet and printable report"),
-    ("Available", "Edge messages: the camera produces small JSON summaries and alerts "
-                  "(and can POST them to a server)"),
-    ("Available", "Cloud processing: frames uploaded to a real server (built-in or free online) "
-                  "that runs the AI, with adjustable internet speed, delay and loss"),
-    ("Available", "Hybrid mode, measured Edge vs Cloud comparison and a city cost calculator"),
-    ("Available", "Intel GPU / NPU / CPU acceleration with Intel OpenVINO (up to several times faster)"),
-    ("Planned", "City-wide sync: messages from every junction combined into one live traffic "
-                "map and congestion dashboard"),
-    ("Planned", "Instant alerts to traffic police for overspeeding, wrong-way and red-light "
-                "violations - with time, place and a short evidence clip"),
-    ("Planned", "Stolen & wanted vehicle detection: number plates read on the camera, "
-                "matched against a police watchlist in the cloud, nearest patrol alerted"),
-    ("Planned", "Smart signals: green times adjusted from live queue lengths, plus a green "
-                "wave for ambulances and fire trucks"),
-    ("Planned", "Accident & breakdown detection: a vehicle stopped in a running lane notifies "
-                "Rescue 1122 automatically"),
-    ("Planned", "Planning data for civil engineers: peak hours, growth trends and PCU volumes "
-                "for road design, widening and junction improvement"),
+    ("Available", "Vehicle detection & tracking in videos, laptop cameras and CCTV (Hikvision, "
+                  "Dahua, CP Plus, Tapo, Reolink, EZVIZ and more)"),
+    ("Available", "Speed, direction, line counting, overspeed, wrong-way and animal-on-road alerts"),
+    ("Available", "Pedestrians and animals, vehicle colours and a live congestion level"),
+    ("Available", "Camera calibration: measured speeds, headways and travel time in real metres"),
+    ("Available", "Traffic study: flow, PCU/h, V/C, Level of Service, PHF, 85th percentile speed, "
+                  "headways, occupancy, density and a printable report"),
+    ("Available", "NVIDIA and AMD graphics cards (DirectML), Intel GPU / NPU (OpenVINO), "
+                  "YOLOv8 and YOLO11 models"),
+    ("Available", "Edge, Cloud and Hybrid processing with a built-in or free online server"),
+    ("Next - v1.1", "Intersections: turning movement counts and diagram, lane-wise volume, queue "
+                    "length, intersection delay and signal timing advice"),
+    ("Next - v1.2", "Safety and environment: near-miss conflict analysis, pedestrian crossing "
+                    "times, trajectory heatmaps, emission estimates, growth forecasting"),
+    ("Next - v1.3", "Several CCTV cameras at once with combined statistics, and export to the "
+                    "SUMO traffic simulator"),
+    ("Planned", "Number plates, helmet detection and Pakistani vehicle types "
+                "(rickshaw, qingqi) with a local dataset"),
 ]
+
 
 
 class AboutPage(Page):
@@ -1483,8 +1663,8 @@ class AboutPage(Page):
             r = ctk.CTkFrame(what, fg_color="transparent")
             r.pack(fill="x", padx=18, pady=4)
             ok = status == "Available"
-            Pill(r, "AVAILABLE" if ok else "PLANNED", color=T.GREEN if ok else T.AMBER,
-                 bg="#12301f" if ok else T.AMBER_DIM).pack(side="left", anchor="n")
+            Pill(r, "AVAILABLE" if ok else status.upper(), color=T.GREEN if ok else T.ACCENT,
+                 bg="#12301f" if ok else T.ACCENT_DIM).pack(side="left", anchor="n")
             ctk.CTkLabel(r, text=text, font=T.font(13), justify="left", anchor="w",
                          wraplength=680).pack(side="left", padx=12, fill="x")
         flow = ctk.CTkLabel(what, text="Camera (edge AI)  →  JSON message, a few hundred bytes  "

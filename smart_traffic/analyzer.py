@@ -21,8 +21,11 @@ import cv2
 import numpy as np
 
 from .cloud import CloudSync
-from .config import (ALERT_COLOR, CLASS_COLORS, LINE_COLOR, REAL_LENGTH_M, REAL_WIDTH_M,
-                     Settings, documents_dir, model_path)
+from .colors import vehicle_color
+from .config import (ALERT_COLOR, ANIMALS, CLASS_COLORS, LINE_COLOR, OTHER_CLASSES, OTHER_COLORS,
+                     REAL_LENGTH_M, REAL_WIDTH_M, Settings, documents_dir, model_path)
+
+CONGESTION = ["Free flow", "Moderate", "Heavy", "Jammed"]
 from .sources import FrameSource, describe_source, is_live, normalise
 
 
@@ -45,6 +48,14 @@ class Track:
         self.current_speed = None
         self.crossed = None                  # "Forward" / "Backward"
         self.alerts = set()
+        self.color_votes = defaultdict(int)
+        self.color_samples = 0
+        self.world = None
+        self.gate_t = {}                     # calibrated zone: "near"/"far" edge -> time
+
+    @property
+    def color(self):
+        return max(self.color_votes, key=self.color_votes.get) if self.color_votes else ""
 
     @property
     def vtype(self):
@@ -54,15 +65,19 @@ class Track:
     def duration(self):
         return 0.0 if self.first_t is None else self.last_t - self.first_t
 
-    def update(self, t, x, y, m_per_px, vtype, s: Settings):
+    def update(self, t, x, y, m_per_px, vtype, s: Settings, world=None):
+        """x, y in pixels. world = (x, y) in metres on the road when the camera is calibrated."""
         self.type_votes[vtype] += 1
         if self.first_pos is None:
             self.first_pos, self.first_t = (x, y), t
+        self.last_pos, self.last_t = (x, y), t
+        if world is not None:          # calibrated: measure in real metres
+            x, y, m_per_px = world[0], world[1], 1.0
+            self.world = world
         if self.history:          # big jump = tracker swapped IDs -> restart window
             tp, xp, yp, sp = self.history[-1]
             if ((x - xp) ** 2 + (y - yp) ** 2) ** 0.5 * sp > 1.5 + 40 / 3.6 * (t - tp):
                 self.history.clear()
-        self.last_pos, self.last_t = (x, y), t
         self.history.append((t, x, y, m_per_px))
         while self.history and t - self.history[0][0] > s.speed_window_sec:
             self.history.popleft()
@@ -132,7 +147,9 @@ class _LogForwarder(logging.Handler):
 
     def emit(self, record):
         try:
-            msg = record.getMessage().replace("WARNING", "").strip(" ⚠️:")
+            import re
+            msg = re.sub(r"\x1b\[[0-9;]*m", "", record.getMessage())   # no terminal colour codes
+            msg = msg.replace("WARNING", "").replace("ERROR", "").strip(" ⚠️❌:")
             if "NMS time limit" in msg:
                 self.nms_slow += 1
                 if self.nms_slow == 1:
@@ -186,6 +203,13 @@ class TrafficAnalyzer:
         self.mode = self.s.processing if self.s.processing in ("Edge", "Cloud", "Hybrid") else "Edge"
         self.infer_ms = []            # edge: AI time per frame
         self.nms_slow = 0
+        self.others = {}              # people / animals: id -> {"type", "first_t", "last_t"}
+        self.congestion = 0           # index into CONGESTION (live)
+        self.congestion_log = []      # (t, level) once per second
+        self._frame = None
+        self.occupied_frames = 0      # frames in which a vehicle covers the counting line
+        self.H = None                 # pixel -> metres (camera calibration)
+        self.cal = None
 
     # -- public ---------------------------------------------------------------
     def stop(self):
@@ -227,6 +251,7 @@ class TrafficAnalyzer:
             raise VideoError(str(e))
         self.w, self.h, self.fps = src.width, src.height, src.fps
         self.heat = np.zeros((self.h // 8 + 1, self.w // 8 + 1), np.float32)
+        self._setup_calibration()
         sync_url = self.s.cloud_url
         if self.mode == "Hybrid" and not sync_url:
             sync_url = self.s.server_url() + "/api/ingest"
@@ -238,6 +263,8 @@ class TrafficAnalyzer:
         horizontal = self.s.orientation == "Horizontal"
         line = int((self.h if horizontal else self.w) * self.s.line_position)
         class_ids = list(self.s.classes) or list(range(80))
+        if self.s.detect_people_animals:
+            class_ids += [c for c in OTHER_CLASSES if c not in class_ids]
 
         track_args = dict(persist=True, classes=class_ids, conf=self.s.confidence,
                           imgsz=int(self.s.image_size), tracker=tracker_cfg, device=device,
@@ -249,12 +276,18 @@ class TrafficAnalyzer:
                 model.predict(np.zeros((self.h, self.w, 3), np.uint8), imgsz=int(self.s.image_size),
                               device=device, verbose=False)
             except Exception as e:
-                if "OpenVINO" in self.device_name:      # Intel engine failed to start -> plain CPU
-                    from ultralytics import YOLO
+                if "OpenVINO" in self.device_name or "DirectML" in self.device_name:
+                    from ultralytics import YOLO           # GPU engine failed -> plain CPU
                     self.warn(f"{self.device_name} could not start ({type(e).__name__}) - "
                               "using the normal CPU mode.")
-                    model, device, self.device_name = YOLO(model_path(self.s.model_size)), "cpu", "CPU"
+                    model = YOLO(model_path(self.s.model_size, self.s.ai_model))
+                    device, self.device_name = "cpu", "CPU"
                     track_args["device"] = "cpu"
+            if "DirectML" in self.device_name:
+                from . import accel
+                if accel.dml_in_use(model) is False:
+                    self.warn("The graphics card could not be used - running on the CPU.")
+                    self.device_name = "CPU (graphics card not available)"
             self._events.append(("info", 0.0, f"AI running on: {self.device_name}"))
 
         writer = None
@@ -300,6 +333,7 @@ class TrafficAnalyzer:
                         break
                     boxes = None
 
+                self._frame = frame
                 now = self._update_tracks(boxes, t, line, horizontal)
                 self.timeline.append((t, len(now)))
                 try:
@@ -375,7 +409,37 @@ class TrafficAnalyzer:
             "mode": self.mode,
             "net": self.remote.stats() if self.remote is not None else None,
             "ai_ms": statistics.mean(self.infer_ms[-30:]) if self.infer_ms else 0.0,
+            "pedestrians": self.count_others()[0],
+            "animals": sum(self.count_others()[1].values()),
+            "by_type": self.crossed_by_type(),
+            "congestion": CONGESTION[self.congestion],
+            "colors": self.color_counts(),
         }
+
+    def count_others(self):
+        """(pedestrians, {animal: n}) seen long enough to be real."""
+        people, animals = 0, defaultdict(int)
+        for o in self.others.values():
+            if o["last_t"] - o["first_t"] < self.s.min_track_sec:
+                continue
+            if o["type"] == "person":
+                people += 1
+            else:
+                animals[o["type"]] += 1
+        return people, dict(animals)
+
+    def crossed_by_type(self):
+        d = defaultdict(int)
+        for _, _, vt, _ in self.crossings:
+            d[vt] += 1
+        return dict(sorted(d.items(), key=lambda kv: -kv[1]))
+
+    def color_counts(self):
+        d = defaultdict(int)
+        for v in self.vehicles():
+            if v.color:
+                d[v.color] += 1
+        return dict(sorted(d.items(), key=lambda kv: -kv[1]))
 
     def summary(self):
         from .traffic_study import traffic_study
@@ -420,8 +484,15 @@ class TrafficAnalyzer:
             "alerts": {
                 "overspeed": sum(1 for a in self.alert_log if a["alert"] == "OVERSPEED"),
                 "wrong_way": sum(1 for a in self.alert_log if a["alert"] == "WRONG WAY"),
+                "animal": sum(1 for a in self.alert_log if a["alert"] == "ANIMAL ON ROAD"),
             },
             "traffic_study": traffic_study(self, vehicles, duration),
+            "people_animals": {"pedestrians": self.count_others()[0],
+                               "animals": self.count_others()[1]},
+            "colors": self.color_counts(),
+            "congestion": {"worst": CONGESTION[max((c for _, c in self.congestion_log), default=0)],
+                           "most_common": CONGESTION[statistics.mode([c for _, c in self.congestion_log])]
+                           if self.congestion_log else CONGESTION[0]},
             "edge_cloud": {"messages": self.cloud.sent if self.cloud else 0,
                            "bytes": self.cloud.bytes if self.cloud else 0,
                            "delivered": self.cloud.delivered if self.cloud else 0,
@@ -455,37 +526,28 @@ class TrafficAnalyzer:
 
     # -- internals ------------------------------------------------------------
     def _load_model(self):
-        """Pick the fastest engine (NVIDIA / Intel OpenVINO / CPU) and load the model.
+        """Pick the fastest engine (NVIDIA/AMD DirectML, Intel OpenVINO, CPU) and load the model.
         Returns (model, device, half). Falls back to plain CPU if anything goes wrong."""
-        from ultralytics import YOLO
-        from . import accel
+        from . import accel, disable_tracking
+        disable_tracking()
         engine, device, label = accel.resolve(self.s.device)
-        if self.s.device in ("Intel GPU", "Intel NPU", "NVIDIA", "GPU") and \
-                label.split(" ")[0] == "CPU":
+        if self.s.device not in ("Auto", "CPU") and label.split(" ")[0] == "CPU":
             self.warn(f"{self.s.device} not found on this computer - using the CPU.")
         if self._model is not None:
             self.device_name = label if engine == "torch" else "CPU"
             return self._model, (device if engine == "torch" else "cpu"), engine == "torch" and device == 0
-        if engine == "openvino":
-            try:
-                path = accel.openvino_model(self.s.model_size,
-                                            progress=lambda m: self._events.append(("info", 0.0, m)))
-                model = YOLO(path, task="detect")
-                self.device_name = label
-                return model, device, False
-            except Exception as e:
-                self.warn(f"Intel acceleration failed ({type(e).__name__}) - using the normal CPU mode.")
-                engine, device, label = "torch", "cpu", "CPU"
-        self.device_name = label
-        half = device == 0
         try:
-            return YOLO(model_path(self.s.model_size)), device, half
+            model, device, label, half = accel.load(
+                self.s.device, self.s.model_size, self.s.ai_model,
+                progress=lambda m: self._events.append(("info", 0.0, m)))
+            self.device_name = label
+            return model, device, half
         except Exception as e:
-            if self.s.model_size != "Fast":
-                self.warn(f"Could not load the {self.s.model_size} model ({e}). "
-                          "Using Fast model instead.")
-                return YOLO(model_path("Fast")), device, half
-            raise
+            from ultralytics import YOLO
+            self.warn(f"Could not load the {self.s.ai_model} {self.s.model_size} model ({e}). "
+                      "Using the standard model instead.")
+            self.device_name = "CPU"
+            return YOLO(model_path("Fast", "YOLOv8")), "cpu", False
 
     def _tracker_config(self, stride):
         fps = self.fps / stride
@@ -511,9 +573,12 @@ class TrafficAnalyzer:
         for xyxy, cls_id, tid in zip(boxes.xyxy.tolist(), boxes.cls.tolist(),
                                      boxes.id.tolist()):
             vtype = self.s.classes.get(int(cls_id))
-            if vtype is None:
-                continue
             x1, y1, x2, y2 = map(int, xyxy)
+            if vtype is None:
+                other = OTHER_CLASSES.get(int(cls_id))
+                if other and self.s.detect_people_animals:
+                    self._update_other(int(tid), other, t, (x1, y1, x2, y2))
+                continue
             if (x2 - x1) < self.s.min_box_frac * self.w:
                 continue
             cx, cy = (x1 + x2) / 2.0, float(y2)              # bottom-centre = road contact
@@ -523,7 +588,13 @@ class TrafficAnalyzer:
             if tr is None:
                 tr = self.tracks[tid] = Track(tid, vtype)
             prev = tr.last_pos
-            tr.update(t, cx, cy, m_per_px, vtype, self.s)
+            world = self._to_world(cx, cy) if self.H is not None else None
+            prev_world = tr.world
+            tr.update(t, cx, cy, m_per_px, vtype, self.s, world=world)
+            if world is not None and prev_world is not None:   # travel time across the area
+                for edge, val in (("near", 0.0), ("far", self.cal["length_m"])):
+                    if edge not in tr.gate_t and (prev_world[1] - val) * (world[1] - val) < 0:
+                        tr.gate_t[edge] = t
 
             if tr.current_speed is not None and tr.current_speed > self.s.stopped_kmh:
                 hy = min(int(cy) // 8, self.heat.shape[0] - 1)
@@ -542,9 +613,72 @@ class TrafficAnalyzer:
                     self.crossings.append((round(t, 2), tr.id, tr.vtype, crossed))
                     self._events.append(("cross", t, f"#{tr.id} {tr.vtype} crossed "
                                                      f"{crossed.lower()}"))
+            if self.s.detect_colors and self._frame is not None and tr.color_samples < 7 \
+                    and self.processed % 4 == tid % 4:
+                try:
+                    c = vehicle_color(self._frame, (x1, y1, x2, y2))
+                    if c:
+                        tr.color_votes[c] += 1
+                        tr.color_samples += 1
+                except Exception:
+                    pass
             self._check_alerts(tr, t)
             now.append((tr, (x1, y1, x2, y2)))
+        self._update_congestion(now, t)
+        for _, (x1, y1, x2, y2) in now:          # occupancy of the counting line
+            if (y1 <= line <= y2) if horizontal else (x1 <= line <= x2):
+                self.occupied_frames += 1
+                break
         return now
+
+    def _setup_calibration(self):
+        from .calibration import homography
+        try:
+            self.H, self.cal = homography(self.s.calibration, self.w, self.h)
+        except Exception as e:
+            self.H = self.cal = None
+            if self.s.calibration.get("enabled"):
+                self.warn(f"Camera calibration ignored: {e}")
+        if self.H is not None:
+            self._events.append(("info", 0.0, f"Calibrated camera: speeds in real metres "
+                                              f"({self.cal['width_m']} x {self.cal['length_m']} m area)"))
+
+    def _to_world(self, x, y):
+        p = self.H @ np.array([x, y, 1.0])
+        return (float(p[0] / p[2]), float(p[1] / p[2])) if abs(p[2]) > 1e-9 else None
+
+    def _update_other(self, tid, kind, t, box):
+        o = self.others.get(tid)
+        if o is None:
+            o = self.others[tid] = {"type": kind, "first_t": t, "last_t": t, "alerted": False}
+        o["last_t"], o["box"], o["seen_t"] = t, box, t
+        if kind in ANIMALS and not o["alerted"] and t - o["first_t"] >= 1.0:
+            o["alerted"] = True
+            a = {"time_s": round(t, 2), "vehicle_id": tid, "type": kind, "alert": "ANIMAL ON ROAD",
+                 "speed_kmh": 0.0, "direction": ""}
+            self.alert_log.append(a)
+            self._events.append(("alert", t, f"Animal on the road: {kind} #{tid}"))
+
+    def _update_congestion(self, now, t):
+        moving = [tr.recent_speed() for tr, _ in now if tr.duration >= self.s.min_track_sec]
+        n = len(now)
+        speed = statistics.median(moving) if moving else 99.0
+        if n >= 10 and speed < 5:
+            level = 3
+        elif n >= 7 and speed < 15:
+            level = 2
+        elif n >= 4 and speed < 30:
+            level = 1
+        else:
+            level = 0
+        # smooth: move one step at a time so the label does not flicker
+        if level > self.congestion:
+            self.congestion += 1 if t - getattr(self, "_cong_t", -9) > 2 else 0
+        elif level < self.congestion:
+            self.congestion -= 1 if t - getattr(self, "_cong_t", -9) > 2 else 0
+        if not self.congestion_log or t - self.congestion_log[-1][0] >= 1.0:
+            self.congestion_log.append((t, self.congestion))
+            self._cong_t = t
 
     def _check_alerts(self, tr, t):
         if tr.duration < self.s.min_track_sec:
@@ -598,7 +732,8 @@ class TrafficAnalyzer:
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, lw)
             speed = f" {tr.current_speed:.0f}km/h" if tr.current_speed is not None else ""
             arrow = {"Forward": " FWD", "Backward": " BWD"}.get(self._dir(tr), "")
-            label = f"{tr.vtype} #{tr.id}{speed}{arrow}"
+            col = f" {tr.color}" if tr.color else ""
+            label = f"{tr.vtype} #{tr.id}{col}{speed}{arrow}"
             if alert:
                 label += "  " + " + ".join(sorted(tr.alerts))
             (tw, tht), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, fs, th)
@@ -608,6 +743,14 @@ class TrafficAnalyzer:
             cv2.putText(frame, label, (x1 + pad, y1 - pad), cv2.FONT_HERSHEY_SIMPLEX, fs,
                         (255, 255, 255) if alert else (15, 15, 15), th, cv2.LINE_AA)
 
+        for oid, o in self.others.items():
+            if o.get("seen_t") != t:
+                continue
+            ox1, oy1, ox2, oy2 = o["box"]
+            oc = OTHER_COLORS["person" if o["type"] == "person" else "animal"]
+            cv2.rectangle(frame, (ox1, oy1), (ox2, oy2), oc, max(1, lw - 1))
+            cv2.putText(frame, f"{o['type']} #{oid}", (ox1, max(12, oy1 - 4)),
+                        cv2.FONT_HERSHEY_SIMPLEX, fs * 0.9, oc, th, cv2.LINE_AA)
         fwd = sum(1 for c in self.crossings if c[3] == "Forward")
         bwd = len(self.crossings) - fwd
         head = f"{self.name}   {_clock(t)}   FWD {fwd}   BWD {bwd}"

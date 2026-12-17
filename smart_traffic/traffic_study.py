@@ -6,10 +6,70 @@ V/C         = PCU/h divided by road capacity (lanes x capacity per lane)
 LOS         = Level of Service from V/C (simplified planning-level table)
 Speeds      = time-mean speed (arithmetic mean) and space-mean speed (harmonic mean)
 Density k   = q / space-mean speed   (fundamental relation q = k * v)
+PHF         = hourly volume / (4 x peak 15-min volume)   (shorter bins for short videos)
+85th %ile   = speed that 85 % of vehicles do not exceed (design / speed-limit studies)
+Headway     = time between consecutive vehicles at the line; space headway = time headway x speed
+Occupancy   = % of time a vehicle covers the counting line
+Travel time = time to cross the calibrated road section (needs camera calibration)
 """
 
 import statistics
 from collections import defaultdict
+
+
+def percentile(values, p):
+    if not values:
+        return 0.0
+    v = sorted(values)
+    k = (len(v) - 1) * p / 100
+    f = int(k)
+    c = min(f + 1, len(v) - 1)
+    return v[f] + (v[c] - v[f]) * (k - f)
+
+
+def peak_hour_factor(crossings, duration):
+    """PHF with 15-min bins for >= 1 h of data; shorter bins (labelled) for short videos."""
+    if duration >= 3600:
+        b = 900
+    elif duration >= 1200:
+        b = 300
+    elif duration >= 120:
+        b = 60
+    else:
+        b = max(10, int(duration // 6) or 10)
+    n = max(1, int(duration // b))
+    counts = [0] * n
+    for t, *_ in crossings:
+        i = int(t // b)
+        if i < n:
+            counts[i] += 1
+    peak = max(counts) if counts else 0
+    total = sum(counts)
+    phf = total / (n * peak) if peak else 0.0
+    return round(phf, 2), b, n
+
+
+def headways(crossings, vehicles_by_id):
+    """Time and space headways per direction from line crossings."""
+    out = {}
+    for d in ("Forward", "Backward"):
+        times = sorted((t, vid) for t, vid, _, dr in crossings if dr == d)
+        ht, hs = [], []
+        for (t0, _), (t1, vid) in zip(times, times[1:]):
+            dt = t1 - t0
+            if dt <= 0:
+                continue
+            ht.append(dt)
+            v = vehicles_by_id.get(vid)
+            sp = v.avg_speed() / 3.6 if v is not None and v.avg_speed() > 0 else None
+            if sp:
+                hs.append(dt * sp)
+        out[d] = {"n": len(ht),
+                  "mean_s": round(statistics.mean(ht), 2) if ht else 0.0,
+                  "min_s": round(min(ht), 2) if ht else 0.0,
+                  "median_s": round(statistics.median(ht), 2) if ht else 0.0,
+                  "space_mean_m": round(statistics.mean(hs), 1) if hs else 0.0}
+    return out
 
 LOS_TABLE = [  # (max V/C, grade, meaning)
     (0.60, "A", "Free flow"),
@@ -84,10 +144,31 @@ def traffic_study(an, vehicles, duration):
     heavy = sum(n for vt, n in composition.items() if vt in ("bus", "truck"))
     two_wheel = sum(n for vt, n in composition.items() if vt in ("motorcycle", "bicycle"))
 
+    # extra traffic-engineering measures
+    phf, phf_bin, phf_n = peak_hour_factor(crossings, duration)
+    by_id = {v.id: v for v in vehicles}
+    hw = headways(crossings, by_id)
+    occ = 100.0 * getattr(an, "occupied_frames", 0) / max(1, an.processed)
+    tt = []
+    cal = getattr(an, "cal", None)
+    if cal:
+        for v in vehicles:
+            g = getattr(v, "gate_t", {})
+            if "near" in g and "far" in g and abs(g["far"] - g["near"]) > 0.2:
+                tt.append(abs(g["far"] - g["near"]))
+    calibrated = cal is not None
+
     notes = []
     if duration < 900:
         notes.append(f"Hourly values are extrapolated from {duration:.0f} s of video. "
                      "Record at least 15 minutes (ideally the peak hour) for a valid study.")
+    if phf_bin != 900:
+        notes.append(f"PHF uses {phf_bin // 60 if phf_bin >= 60 else phf_bin}"
+                     f"{' min' if phf_bin >= 60 else ' s'} bins because the video is shorter "
+                     "than 1 hour (the standard uses 15-min bins over the peak hour).")
+    if not calibrated:
+        notes.append("Speeds and headways are estimated from typical vehicle sizes. Calibrate "
+                     "the camera (Home > Calibrate) for measured values and travel time.")
     notes.append("LOS uses a simplified V/C table. Capacity = lanes x capacity per lane "
                  "(set in Settings).")
 
@@ -114,5 +195,21 @@ def traffic_study(an, vehicles, duration):
         "two_wheeler_pct": round(100 * two_wheel / total, 1),
         "pcu_factors": dict(pcu),
         "intervals": intervals,
+        "phf": phf,
+        "phf_bin_s": phf_bin,
+        "phf_bins": phf_n,
+        "speed_85th_kmh": round(percentile(speeds, 85), 1),
+        "speed_15th_kmh": round(percentile(speeds, 15), 1),
+        "speed_50th_kmh": round(percentile(speeds, 50), 1),
+        "speed_sd_kmh": round(statistics.pstdev(speeds), 1) if len(speeds) > 1 else 0.0,
+        "headway": hw,
+        "occupancy_pct": round(occ, 1),
+        "calibrated": calibrated,
+        "travel_time": ({"section_m": cal["length_m"], "vehicles": len(tt),
+                         "mean_s": round(statistics.mean(tt), 2) if tt else 0.0,
+                         "min_s": round(min(tt), 2) if tt else 0.0,
+                         "max_s": round(max(tt), 2) if tt else 0.0,
+                         "speed_kmh": round(cal["length_m"] / statistics.mean(tt) * 3.6, 1)
+                         if tt else 0.0} if calibrated else None),
         "notes": notes,
     }

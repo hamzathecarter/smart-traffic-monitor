@@ -18,7 +18,7 @@ class Toaster:
     """Small non-blocking notifications in the bottom-right corner.
     Repeated messages are merged ("x3") instead of stacking up."""
 
-    COLORS = {"info": T.BLUE, "success": T.GREEN, "warning": T.AMBER, "error": T.RED}
+    COLORS = {"info": T.BLUE, "success": T.GREEN, "warning": T.ORANGE, "error": T.RED}
 
     def __init__(self, root):
         self.root = root
@@ -36,8 +36,8 @@ class Toaster:
                 it["label"].configure(text=f"{msg}   ×{it['count']}")
                 it["expires"] = time.time() + duration
                 return
-        frame = ctk.CTkFrame(self.root, fg_color=T.CARD_HI, corner_radius=10,
-                             border_width=1, border_color=T.BORDER)
+        frame = ctk.CTkFrame(self.root, fg_color="#323234", corner_radius=14,
+                             border_width=1, border_color="#48484a")
         dot = ctk.CTkLabel(frame, text="●", text_color=self.COLORS.get(kind, T.BLUE),
                            font=T.font(14), width=14)
         dot.pack(side="left", padx=(12, 6), pady=10)
@@ -78,12 +78,14 @@ class Toaster:
 # ---------------------------------------------------------- basic blocks ----
 class Card(ctk.CTkFrame):
     def __init__(self, master, title=None, subtitle=None, **kw):
-        kw.setdefault("corner_radius", 14)
+        kw.setdefault("corner_radius", T.R_CARD)
         kw.setdefault("fg_color", T.CARD)
+        kw.setdefault("border_width", 1)
+        kw.setdefault("border_color", T.SEPARATOR)
         super().__init__(master, **kw)
         self.body = self
         if title:
-            ctk.CTkLabel(self, text=title, font=T.font(15, "bold"), anchor="w").pack(
+            ctk.CTkLabel(self, text=title, font=T.font(14, "bold"), anchor="w").pack(
                 fill="x", padx=18, pady=(16, 0 if subtitle else 10))
             if subtitle:
                 ctk.CTkLabel(self, text=subtitle, font=T.font(12), text_color=T.SUB,
@@ -93,11 +95,12 @@ class Card(ctk.CTkFrame):
 
 class Kpi(ctk.CTkFrame):
     def __init__(self, master, title, value="–", color=None, sub=None):
-        super().__init__(master, fg_color=T.CARD, corner_radius=12)
-        ctk.CTkLabel(self, text=title.upper(), font=T.font(10, "bold"), text_color=T.MUTED,
+        super().__init__(master, fg_color=T.CARD, corner_radius=T.R_CARD, border_width=1,
+                         border_color=T.SEPARATOR)
+        ctk.CTkLabel(self, text=title, font=T.font(11, "medium"), text_color=T.SUB,
                      anchor="w").pack(fill="x", padx=14, pady=(10, 0))
-        self.value = ctk.CTkLabel(self, text=value, font=T.font(24, "bold"), anchor="w",
-                                  text_color=color or T.TEXT)
+        self.value = ctk.CTkLabel(self, text=value, font=T.font(24, "bold", display=True),
+                                  anchor="w", text_color=color or T.TEXT)
         self.value.pack(fill="x", padx=14)
         self.sub = ctk.CTkLabel(self, text=sub or "", font=T.font(11), text_color=T.SUB,
                                 anchor="w")
@@ -114,63 +117,73 @@ class Kpi(ctk.CTkFrame):
 class Pill(ctk.CTkLabel):
     def __init__(self, master, text, color=T.AMBER, bg=T.AMBER_DIM):
         super().__init__(master, text=f"  {text}  ", font=T.font(10, "bold"),
-                         text_color=color, fg_color=bg, corner_radius=8, height=22)
+                         text_color=color, fg_color=bg, corner_radius=10, height=22)
 
 
 def primary_button(master, text, command=None, **kw):
-    kw.setdefault("height", 38)
-    return ctk.CTkButton(master, text=text, command=command, fg_color=T.AMBER,
-                         hover_color=T.AMBER_HI, text_color=T.ON_AMBER,
-                         text_color_disabled="#6b5a26", font=T.font(13, "bold"), **kw)
+    kw.setdefault("height", 34)
+    return ctk.CTkButton(master, text=text, command=command, fg_color=T.ACCENT,
+                         hover_color=T.ACCENT_HI, text_color=T.ON_ACCENT,
+                         text_color_disabled="#7f9fbf", font=T.font(13, "medium"), **kw)
 
 
 def danger_button(master, text, command=None, **kw):
-    kw.setdefault("height", 38)
-    return ctk.CTkButton(master, text=text, command=command, fg_color="#2c1719",
-                         hover_color="#3b1d20", text_color=T.RED, font=T.font(13, "bold"),
-                         **kw)
+    kw.setdefault("height", 34)
+    return ctk.CTkButton(master, text=text, command=command, fg_color="#3a2224",
+                         hover_color="#4a2a2c", text_color=T.RED, font=T.font(13, "medium"),
+                         text_color_disabled="#7a5050", **kw)
 
 
 def ghost_button(master, text, command=None, **kw):
     kw.setdefault("height", 34)
-    return ctk.CTkButton(master, text=text, command=command, fg_color="transparent",
-                         hover_color=T.CARD_HI, border_width=1, border_color=T.BORDER,
-                         text_color=T.TEXT, font=T.font(12), **kw)
+    return ctk.CTkButton(master, text=text, command=command, fg_color="#3a3a3c",
+                         hover_color="#48484a", border_width=0,
+                         text_color=T.TEXT, font=T.font(12, "medium"), **kw)
 
 
 # ------------------------------------------------------------ navigation ----
 class NavItem(ctk.CTkFrame):
-    def __init__(self, master, glyph, label, command):
-        super().__init__(master, fg_color="transparent", corner_radius=12, width=70, height=62,
+    """macOS sidebar row: icon + label, rounded selection pill."""
+
+    def __init__(self, master, icon_name, label, command, badge=None):
+        super().__init__(master, fg_color="transparent", corner_radius=8, height=34,
                          cursor="hand2")
         self.pack_propagate(False)
         self.command = command
         self.selected = False
-        self.icon = ctk.CTkLabel(self, text=glyph, font=T.font(20), text_color=T.SUB)
-        self.icon.pack(pady=(9, 0))
-        self.text = ctk.CTkLabel(self, text=label, font=T.font(10), text_color=T.SUB)
-        self.text.pack()
-        for w in (self, self.icon, self.text):
+        self.icon_name = icon_name
+        from .icons import icon
+        self._icon = icon
+        self.icon = ctk.CTkLabel(self, text="", image=icon(icon_name, 17, T.ACCENT), width=22)
+        self.icon.pack(side="left", padx=(10, 8))
+        self.text = ctk.CTkLabel(self, text=label, font=T.font(13), text_color=T.TEXT,
+                                 anchor="w")
+        self.text.pack(side="left", fill="x", expand=True)
+        widgets = [self, self.icon, self.text]
+        if badge:
+            self.badge = ctk.CTkLabel(self, text="", image=icon(badge, 13, T.MUTED), width=16)
+            self.badge.pack(side="right", padx=(0, 10))
+            widgets.append(self.badge)
+        for w in widgets:
             w.bind("<Button-1>", lambda e: self.command())
             w.bind("<Enter>", lambda e: self._hover(True))
             w.bind("<Leave>", lambda e: self._hover(False))
 
     def _hover(self, on):
         if not self.selected:
-            self.configure(fg_color=T.CARD if on else "transparent")
+            self.configure(fg_color="#323235" if on else "transparent")
 
     def set_selected(self, sel):
         self.selected = sel
-        self.configure(fg_color=T.CARD_HI if sel else "transparent")
-        self.icon.configure(text_color=T.AMBER if sel else T.SUB)
-        self.text.configure(text_color=T.TEXT if sel else T.SUB)
+        self.configure(fg_color=T.SELECT if sel else "transparent")
+        self.text.configure(font=T.font(13, "medium") if sel else T.font(13))
 
 
 # ------------------------------------------------------------ image view ----
 class ImageView(tk.Canvas):
     """Fast image display: resizes to fit and reuses one PhotoImage."""
 
-    def __init__(self, master, empty_text="", bg="#090b0e"):
+    def __init__(self, master, empty_text="", bg=T.PANEL):
         super().__init__(master, bg=bg, highlightthickness=0, bd=0)
         self.empty_text = empty_text
         self._bgr = None
@@ -257,7 +270,7 @@ class DataTable(ctk.CTkFrame):
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
         sb.pack(side="right", fill="y", pady=6)
-        self.tree.tag_configure("odd", background="#161a21")
+        self.tree.tag_configure("odd", background="#232325")
         self.tree.tag_configure("alert", foreground=T.RED)
         self.empty = empty
         self._rows = []

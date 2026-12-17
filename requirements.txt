@@ -5,3 +5,5 @@ pillow>=10.0
 matplotlib>=3.7
 numpy>=1.24
 lap>=0.5.12
+onnxruntime-directml>=1.20; sys_platform == "win32"   # optional: NVIDIA / AMD graphics cards
+openvino>=2024.0                                       # optional: Intel GPU / NPU

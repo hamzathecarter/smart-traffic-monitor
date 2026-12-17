@@ -17,6 +17,10 @@ for _extra in (os.path.join(HERE, "vendor"), os.path.join(HERE, "packaging", "ve
         sys.path.insert(1, _extra)
         break
 os.environ.setdefault("OPENVINO_TELEMETRY_DISABLE", "1")
+sys.modules.setdefault("openvino_telemetry", None)       # OpenVINO sends no usage statistics
+os.environ.setdefault("YOLO_AUTOINSTALL", "False")      # never pip-install anything at runtime
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|stimeout;8000000")
 
 
 def main():
@@ -43,16 +47,19 @@ def main():
     from smart_traffic.config import Settings, load_json, resource_path, save_json
     from smart_traffic.ui import theme as T
     from smart_traffic.ui.pages import (AboutPage, AnalyzePage, FeedbackPage,
-                                        ResultsPage, SettingsPage, UpdateWindow, open_path)
-    from smart_traffic.ui.cloud_pages import CloudPage, LearnPage
+                                        SettingsPage, UpdateWindow, open_path)
+    from smart_traffic.ui.v1_pages import (CloudConnectPage, ExtrasPage, HowToPage,
+                                           SimpleResultsPage)
     from smart_traffic.ui.widgets import NavItem, SysMonitor, Toaster
     from smart_traffic.errors import show_error
 
+    T.load_fonts()
     T.apply()
 
     class App(ctk.CTk):
         def __init__(self, video=None):
             super().__init__()
+            T.apply()                              # again, now that the fonts can be found
             self.title(APP_NAME)
             self.geometry("1440x880")
             self.minsize(1180, 740)
@@ -72,20 +79,22 @@ def main():
             self.content.grid_columnconfigure(0, weight=1)
             self._build_status()
 
-            self.pages = {
-                "analyze": AnalyzePage(self.content, self),
-                "results": ResultsPage(self.content, self),
-                "cloud": CloudPage(self.content, self),
-                "learn": LearnPage(self.content, self),
-                "settings": SettingsPage(self.content, self),
-                "feedback": FeedbackPage(self.content, self),
-                "about": AboutPage(self.content, self),
-            }
-            for p in self.pages.values():
+            self.pages = {}
+            self.pages["cloud"] = CloudConnectPage(self.content, self)
+            self.pages["analyze"] = AnalyzePage(self.content, self)
+            self.pages["howto"] = HowToPage(self.content, self)
+            self.pages["results"] = SimpleResultsPage(self.content, self)
+            self.pages["settings"] = SettingsPage(self.content, self)
+            self.pages["feedback"] = FeedbackPage(self.content, self)
+            self.pages["about"] = AboutPage(self.content, self)
+            self.pages["extras"] = ExtrasPage(self.content, self)
+            for p in list(self.pages.values()):
                 p.grid(row=0, column=0, sticky="nsew")
+            self.pages.update(self.pages["extras"].build_pages())   # lab pages inside Extras
             self.toaster = Toaster(self)
             self.show_page("analyze")
             self._bind_keys()
+            self.after(150, lambda: T.dark_title_bar(self))
             self.protocol("WM_DELETE_WINDOW", self._on_close)
             self.after(33, self._tick)
             self.after(1500, self._flush_feedback)
@@ -120,28 +129,51 @@ def main():
                 pass
 
         def _build_rail(self):
-            rail = ctk.CTkFrame(self, width=92, corner_radius=0, fg_color=T.RAIL)
+            rail = ctk.CTkFrame(self, width=228, corner_radius=0, fg_color=T.RAIL,
+                                border_width=0)
             rail.grid(row=0, column=0, rowspan=2, sticky="ns")
             rail.grid_propagate(False)
+            rail.pack_propagate(False)
+            top = ctk.CTkFrame(rail, fg_color="transparent")
+            top.pack(fill="x", padx=14, pady=(18, 12))
             try:
                 img = Image.open(resource_path(os.path.join("assets", "icon.png")))
-                self._rail_logo = ctk.CTkImage(img, img, size=(44, 44))
-                ctk.CTkLabel(rail, image=self._rail_logo, text="").pack(pady=(18, 18))
+                self._rail_logo = ctk.CTkImage(img, img, size=(34, 34))
+                ctk.CTkLabel(top, image=self._rail_logo, text="").pack(side="left")
             except Exception:
-                ctk.CTkLabel(rail, text="STM", font=T.font(16, "bold")).pack(pady=18)
+                pass
+            names = ctk.CTkFrame(top, fg_color="transparent")
+            names.pack(side="left", padx=10)
+            ctk.CTkLabel(names, text="Smart Traffic", font=T.font(14, "bold"), anchor="w").pack(
+                anchor="w")
+            ctk.CTkLabel(names, text=f"Monitor · v{__version__}", font=T.font(11),
+                         text_color=T.SUB, anchor="w").pack(anchor="w")
             self.nav = {}
-            for key, glyph, label in [("analyze", "▶", "Analyze"), ("results", "▤", "Results"),
-                                      ("cloud", "☁", "Cloud"), ("learn", "⇄", "Edge/Cloud"),
-                                      ("settings", "⚙", "Settings"),
-                                      ("feedback", "✉", "Feedback"), ("about", "ⓘ", "About")]:
-                item = NavItem(rail, glyph, label, lambda k=key: self.show_page(k))
-                item.pack(pady=3, padx=11)
+
+            def add(key, ic, label, parent=rail, badge=None, side="top"):
+                item = NavItem(parent, ic, label, lambda k=key: self.show_page(k), badge=badge)
+                item.pack(fill="x", padx=10, pady=1, side=side)
                 self.nav[key] = item
-            ctk.CTkLabel(rail, text=f"v{__version__}", font=T.font(10),
-                         text_color=T.MUTED).pack(side="bottom", pady=14)
+
+            add("extras", "sparkle", "Extras", badge="lock")
+            ctk.CTkFrame(rail, height=1, fg_color=T.SEPARATOR).pack(fill="x", padx=18, pady=8)
+            ctk.CTkLabel(rail, text="Traffic", font=T.font(11, "medium"), text_color=T.MUTED,
+                         anchor="w").pack(fill="x", padx=22, pady=(2, 2))
+            for key, ic, label in [("analyze", "home", "Home"), ("howto", "book", "How to"),
+                                   ("results", "chart", "Results"), ("cloud", "cloud", "Cloud")]:
+                add(key, ic, label)
+            bottom = ctk.CTkFrame(rail, fg_color="transparent")
+            bottom.pack(side="bottom", fill="x", pady=(0, 12))
+            for key, ic, label in [("settings", "gear", "Settings"), ("feedback", "bubble", "Feedback"),
+                                   ("about", "info", "About")]:
+                item = NavItem(bottom, ic, label, lambda k=key: self.show_page(k))
+                item.pack(fill="x", padx=10, pady=1)
+                self.nav[key] = item
+            ctk.CTkLabel(bottom, text="Your data stays on this PC", font=T.font(10),
+                         text_color=T.MUTED).pack(pady=(10, 0))
 
         def _build_status(self):
-            bar = ctk.CTkFrame(self, height=34, corner_radius=0, fg_color=T.RAIL)
+            bar = ctk.CTkFrame(self, height=32, corner_radius=0, fg_color=T.TOOLBAR)
             bar.grid(row=1, column=1, sticky="ew")
             bar.grid_propagate(False)
             self.status_lbl = ctk.CTkLabel(bar, text="Ready", font=T.font(12),
@@ -160,6 +192,11 @@ def main():
                 self.sysmon = None
 
         def show_page(self, key):
+            if key in ExtrasPage.TABS:                 # lab pages live inside Extras
+                self.show_page("extras")
+                self.pages["extras"].select(key)
+                self.pages[key].on_show()
+                return
             for k, item in self.nav.items():
                 item.set_selected(k == key)
             page = self.pages[key]
@@ -178,7 +215,7 @@ def main():
             self.bind("<Escape>", lambda e: self.pages["analyze"].stop())
             self.bind("<space>", lambda e: None if typing() else
                       self.pages["analyze"].toggle_pause())
-            for i, k in enumerate(["analyze", "results", "cloud", "learn", "settings",
+            for i, k in enumerate(["analyze", "howto", "results", "cloud", "settings",
                                    "feedback", "about"], 1):
                 self.bind(f"<Control-Key-{i}>", lambda e, k=k: self.show_page(k))
 
@@ -224,7 +261,7 @@ def main():
             save_json("recent.json", self.recent)
 
         def open_benchmark(self):
-            self.show_page("cloud")
+            self.show_page("cloud_lab")
 
         # -- loop --
         def _tick(self):
@@ -240,10 +277,12 @@ def main():
                         res = msg[1]
                         self.pages["analyze"].finished(res)
                         self.pages["results"].load(res.output_dir)
-                        self.pages["results"].show_banner(fresh=True)
+                        self.pages["results_detail"].show_banner(fresh=True)
                         self.status(f"Saved to {res.output_dir}")
                         n = res.summary["traffic_study"]["volume_counted"]
+                        pa = res.summary.get("people_animals") or {}
                         self.toast(f"Analysis complete - {n} vehicles counted, "
+                                   f"{pa.get('pedestrians', 0)} pedestrians, "
                                    f"LOS {res.summary['traffic_study']['los']}.", "success")
                         if res.summary.get("frames_skipped"):
                             self.toast(f"{res.summary['frames_skipped']} frames were skipped "

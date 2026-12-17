@@ -14,6 +14,10 @@ VEHICLE_CLASSES = {
     7: "truck",
 }
 
+# People and animals (counted separately - they are not part of the vehicle traffic study)
+OTHER_CLASSES = {0: "person", 15: "cat", 16: "dog", 17: "horse", 18: "sheep", 19: "cow"}
+ANIMALS = {"cat", "dog", "horse", "sheep", "cow"}
+
 # Typical real-world size of each vehicle in metres.
 # Camera looking ALONG the road (traffic moves up/down): box width ~ vehicle width.
 # Camera looking ACROSS the road (traffic moves left/right): box width ~ vehicle length.
@@ -31,12 +35,20 @@ CLASS_COLORS = {
     "bus": (230, 110, 230),
     "truck": (90, 120, 250),
 }
+OTHER_COLORS = {"person": (255, 200, 120), "animal": (60, 200, 255)}
 ALERT_COLOR = (60, 60, 240)
 LINE_COLOR = (1, 179, 245)          # amber (BGR)
 
-SETTINGS_VERSION = 2                # bump to migrate old saved settings
+SETTINGS_VERSION = 3                # bump to migrate old saved settings
 
 MODEL_SIZES = {"Fast": "yolov8n.pt", "Balanced": "yolov8s.pt", "Accurate": "yolov8m.pt"}
+MODEL_FAMILIES = {"YOLOv8": "yolov8", "YOLO11": "yolo11"}
+_SIZE_LETTER = {"Fast": "n", "Balanced": "s", "Accurate": "m"}
+
+
+def model_file(size="Fast", family="YOLOv8"):
+    """'Fast', 'YOLO11' -> 'yolo11n.pt'"""
+    return f"{MODEL_FAMILIES.get(family, 'yolov8')}{_SIZE_LETTER.get(size, 'n')}.pt"
 
 
 @dataclass
@@ -47,7 +59,10 @@ class Settings:
     model_size: str = "Fast"            # Fast / Balanced / Accurate
     confidence: float = 0.10            # ByteTrack works best with low-confidence input
     image_size: int = 960               # 640 = faster, 960/1280 = finds small, far vehicles
-    device: str = "Auto"                # Auto / CPU / GPU
+    device: str = "Auto"                # Auto / CPU / Intel GPU / Intel NPU / NVIDIA GPU / AMD GPU
+    ai_model: str = "YOLOv8"            # YOLOv8 (classic) / YOLO11 (newer, a bit more accurate)
+    detect_people_animals: bool = True  # also count pedestrians and animals
+    detect_colors: bool = True          # name the colour of each vehicle
     classes: dict = field(default_factory=lambda: dict(VEHICLE_CLASSES))
 
     # counting & alerts
@@ -56,6 +71,10 @@ class Settings:
     speed_limit_kmh: float = 60.0       # 0 = off
     wrong_way: str = "Off"              # Off / Forward / Backward
     speed_calibration: float = 1.0
+
+    # camera calibration: 4 road points (fractions of the frame) forming a real rectangle
+    # near-left, near-right, far-right, far-left; width across the road, length along it
+    calibration: dict = field(default_factory=dict)
 
     # traffic study (civil engineering)
     road_name: str = ""
@@ -127,6 +146,12 @@ class Settings:
             if int(s.image_size) == 640:    # v0.3 default missed far vehicles
                 s.image_size = 960
             s.settings_version = SETTINGS_VERSION
+        if int((d or {}).get("settings_version", 1)) < 3:
+            s.settings_version = SETTINGS_VERSION
+        if s.device in ("NVIDIA", "GPU"):
+            s.device = "NVIDIA GPU"
+        if s.ai_model not in MODEL_FAMILIES:
+            s.ai_model = "YOLOv8"
         if s.processing not in ("Edge", "Cloud", "Hybrid"):
             s.processing = "Edge"
         return s
@@ -192,10 +217,10 @@ def resource_path(name):
     return name
 
 
-def model_path(size="Fast"):
-    name = MODEL_SIZES.get(size, "yolov8n.pt")
-    found = resource_path(name)
-    if os.path.exists(found):
-        return found
+def model_path(size="Fast", family="YOLOv8"):
+    name = model_file(size, family)
+    for cand in (resource_path(name), resource_path(os.path.join("models", name))):
+        if os.path.exists(cand):
+            return cand
     # not bundled: ultralytics downloads it into the app data folder
     return os.path.join(app_data_dir(), name) if os.path.isdir(app_data_dir()) else name

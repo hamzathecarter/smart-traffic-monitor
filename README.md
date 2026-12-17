@@ -6,7 +6,7 @@
 
 A desktop app that counts vehicles in a traffic video, estimates their speed, and makes a basic traffic study.
 
-![Version](https://img.shields.io/badge/version-0.4.1%20beta-f5b301)
+![Version](https://img.shields.io/badge/version-1.0.0%20beta-f5b301)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/Windows-desktop%20app-0078D6)
 ![AI](https://img.shields.io/badge/AI-YOLOv8%20%2B%20ByteTrack-38c487)
@@ -19,12 +19,13 @@ A desktop app that counts vehicles in a traffic video, estimates their speed, an
 
 | | |
 |---|---|
-| **Vehicle tracking** | Cars, bikes, buses, trucks, each with an ID, speed and direction |
-| **Traffic study** | veh/h, PCU/h, V/C ratio, Level of Service (A–F) |
+| **Vehicle tracking** | Cars, bikes, buses, trucks, each with an ID, speed, direction and colour |
+| **Pedestrians and animals** | Counted separately, with an alert when an animal is on the road |
+| **Cameras** | Video files, laptop camera, and CCTV (Hikvision, Dahua, CP Plus, Tapo, Reolink, EZVIZ and more) |
+| **Traffic study** | Flow, PCU/h, V/C, Level of Service, PHF, 85th percentile speed, headways, occupancy |
+| **Camera calibration** | Mark 4 points on the road for measured speeds and travel time |
 | **Reports** | HTML report, CSV files, charts, heatmap |
-| **Edge vs Cloud** | Run both on the same video and compare delay, data used and frames lost |
-| **Cost calculator** | Cost of 100 cameras on edge vs cloud, in USD or PKR |
-| **Intel acceleration** | Faster on Intel CPU / GPU / NPU through OpenVINO |
+| **Graphics cards** | NVIDIA and AMD (DirectML), Intel GPU / NPU (OpenVINO), YOLOv8 or YOLO11 |
 
 <img src="docs/v04_tour.gif" width="100%" alt="v0.4 tour">
 
@@ -65,7 +66,7 @@ python app.py
 
 ## About
 
-I'm Muhammad Hamza, a 1st semester Civil Engineering student at NUST Balochistan Campus, Quetta. This started as my ICT course project on Edge vs Cloud processing for traffic monitoring and grew into this app. I'm still learning to code: Python from Harvard's CS50x, libraries from the Codebasics YouTube channel and Tkinter from Bro Code.There may be mistakes. If you spot one, let me know.
+I'm Muhammad Hamza, a 1st semester Civil Engineering student at NUST Balochistan Campus, Quetta. This started as my ICT course project on Edge vs Cloud processing for traffic monitoring and grew into this app. I'm still learning to code: Python from Harvard's CS50x, libraries from the Codebasics YouTube channel and Tkinter from Bro Code. I also used AI tools (Claude) to help write and debug the code, so there may be mistakes. If you spot one, let me know.
 
 ## Feedback and contact
 

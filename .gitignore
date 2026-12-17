@@ -5,10 +5,14 @@ __pycache__/
 venv/
 env/
 
-# Build output (the .exe goes in GitHub Releases, not in the repo)
+# Build output (the .exe and installer go in GitHub Releases, not in the repo)
 build/
 dist/
 *.spec
+packaging/stage/
+packaging/windows/*.exe
+packaging/*.zip
+packaging/windows/icon.ico
 
 # Results created by the app
 results_*/
@@ -29,3 +33,9 @@ annotated_video.mp4
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# downloaded by packaging/fetch_openvino.py (goes into the update zip, not the repo)
+packaging/vendor/
+
+# AI models shipped inside the update zip (too big for git)
+models/

@@ -65,11 +65,12 @@ def save_vehicles_csv(an, vehicles, path):
         wr = csv.writer(f)
         wr.writerow(["vehicle_id", "type", "direction", "avg_speed_kmh", "top_speed_kmh",
                      "first_seen_s", "last_seen_s", "time_on_screen_s", "crossed_line",
-                     "alerts"])
+                     "alerts", "colour"])
         for v in sorted(vehicles, key=lambda v: v.first_t):
             wr.writerow([v.id, v.vtype, an._dir(v), round(v.avg_speed(), 1),
                          round(v.top_speed(), 1), round(v.first_t, 2), round(v.last_t, 2),
-                         round(v.duration, 2), v.crossed or "No", " + ".join(sorted(v.alerts))])
+                         round(v.duration, 2), v.crossed or "No", " + ".join(sorted(v.alerts)),
+                         getattr(v, "color", "")])
     return path
 
 

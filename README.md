@@ -65,7 +65,7 @@ python app.py
 
 ## About
 
-I'm Muhammad Hamza, a 1st semester Civil Engineering student at NUST Balochistan Campus, Quetta. This started as my ICT course project on Edge vs Cloud processing for traffic monitoring and grew into this app. I'm still learning to code: Python from Harvard's CS50x, libraries from the Codebasics YouTube channel and Tkinter from Bro Code. I also used AI tools (Claude) to help write and debug the code, so there may be mistakes. If you spot one, let me know.
+I'm Muhammad Hamza, a 1st semester Civil Engineering student at NUST Balochistan Campus, Quetta. This started as my ICT course project on Edge vs Cloud processing for traffic monitoring and grew into this app. I'm still learning to code: Python from Harvard's CS50x, libraries from the Codebasics YouTube channel and Tkinter from Bro Code.There may be mistakes. If you spot one, let me know.
 
 ## Feedback and contact
 

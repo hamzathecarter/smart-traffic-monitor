@@ -1,0 +1,12 @@
+{
+  "provider": "google_form",
+  "url": "https://docs.google.com/forms/d/e/1FAIpQLSfRpLQ-BPXbaivftmZkptw31BS-ECwhq89fdmQzZ2rYzQyvWQ/formResponse",
+  "fields": {
+    "Type": "entry.1643022009",
+    "Rating": "entry.775109275",
+    "Name": "entry.926459141",
+    "Email": "entry.1824050974",
+    "Message": "entry.94996215",
+    "System": "entry.158976351"
+  }
+}

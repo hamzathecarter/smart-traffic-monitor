@@ -210,6 +210,11 @@ class TrafficAnalyzer:
         self.occupied_frames = 0      # frames in which a vehicle covers the counting line
         self.H = None                 # pixel -> metres (camera calibration)
         self.cal = None
+        self.traj = None              # TrajectoryWriter: every box of every frame (virtual recount)
+        self.camera_moves = []        # (t, shift_px) when the camera view moved
+        self._ref_gray = None
+        self.start_frame = int(getattr(self.s, "_resume_frame", 0) or 0)
+        self.id_offset = int(getattr(self.s, "_resume_id_offset", 0) or 0)
 
     # -- public ---------------------------------------------------------------
     def stop(self):
@@ -273,8 +278,7 @@ class TrafficAnalyzer:
             track_args["half"] = True
         if model is not None:            # warm-up: the first inference is slow otherwise
             try:
-                model.predict(np.zeros((self.h, self.w, 3), np.uint8), imgsz=int(self.s.image_size),
-                              device=device, verbose=False)
+                model.track(np.zeros((self.h, self.w, 3), np.uint8), **track_args)  # loads once
             except Exception as e:
                 if "OpenVINO" in self.device_name or "DirectML" in self.device_name:
                     from ultralytics import YOLO           # GPU engine failed -> plain CPU
@@ -290,19 +294,26 @@ class TrafficAnalyzer:
                     self.device_name = "CPU (graphics card not available)"
             self._events.append(("info", 0.0, f"AI running on: {self.device_name}"))
 
+        from .trajectories import TrajectoryWriter
+        self.traj = TrajectoryWriter(self.output_dir, self, append=self.start_frame > 0)
+        if self.start_frame and not self.live:
+            src.skip(self.start_frame)
         writer = None
         if self.s.save_video:
             out_fps = self.fps / stride if not self.live else min(self.fps, 15.0)
-            writer = cv2.VideoWriter(os.path.join(self.output_dir, "annotated_video.mp4"),
-                                     cv2.VideoWriter_fourcc(*"mp4v"), out_fps, (self.w, self.h))
+            k = min(1.0, 1280 / max(1, max(self.w, self.h)))     # smaller file, less CPU
+            self._vid_size = (int(self.w * k) // 2 * 2, int(self.h * k) // 2 * 2)
+            name = "annotated_video.mp4" if not self.start_frame else "annotated_video_part2.mp4"
+            writer = cv2.VideoWriter(os.path.join(self.output_dir, name),
+                                     cv2.VideoWriter_fourcc(*"mp4v"), out_fps, self._vid_size)
 
         total = self.total_to_process
-        idx, consecutive_errors = 0, 0
+        idx, consecutive_errors = self.start_frame, 0
         t_start = time.perf_counter()
         last_sync, last_crossings, last_alerts = 0.0, 0, 0
         try:
             while not self._stop:
-                if self.s.max_frames and idx >= self.s.max_frames:
+                if self.s.max_frames and idx - self.start_frame >= self.s.max_frames:
                     break
                 ok, frame = src.read()
                 if not ok or frame is None:
@@ -334,6 +345,9 @@ class TrafficAnalyzer:
                     boxes = None
 
                 self._frame = frame
+                self._frame_idx = idx
+                if idx % 30 == 0:
+                    self._check_camera(frame, t)
                 now = self._update_tracks(boxes, t, line, horizontal)
                 self.timeline.append((t, len(now)))
                 try:
@@ -341,7 +355,8 @@ class TrafficAnalyzer:
                 except Exception:
                     pass
                 if writer is not None:
-                    writer.write(frame)
+                    writer.write(frame if self._vid_size == (self.w, self.h) else
+                                 cv2.resize(frame, self._vid_size, interpolation=cv2.INTER_AREA))
 
                 # edge -> cloud messages
                 if t - last_sync >= self.s.sync_interval_sec:
@@ -362,6 +377,8 @@ class TrafficAnalyzer:
                     src.skip(stride - 1)
         finally:
             src.release()
+            if self.traj is not None:
+                self.traj.close(last_frame=idx)
             if writer is not None:
                 writer.release()
             ul_logger.removeHandler(forwarder)
@@ -487,6 +504,9 @@ class TrafficAnalyzer:
                 "animal": sum(1 for a in self.alert_log if a["alert"] == "ANIMAL ON ROAD"),
             },
             "traffic_study": traffic_study(self, vehicles, duration),
+            "camera_moves": self.camera_moves,
+            "resumed_from_s": round(self.start_frame / max(1.0, self.fps), 1) if self.start_frame else None,
+            "app_version": __import__("smart_traffic").__version__,
             "people_animals": {"pedestrians": self.count_others()[0],
                                "animals": self.count_others()[1]},
             "colors": self.color_counts(),
@@ -570,10 +590,16 @@ class TrafficAnalyzer:
         if boxes is None or boxes.id is None:
             return now
         sizes = REAL_WIDTH_M if horizontal else REAL_LENGTH_M
-        for xyxy, cls_id, tid in zip(boxes.xyxy.tolist(), boxes.cls.tolist(),
-                                     boxes.id.tolist()):
+        confs = boxes.conf.tolist() if getattr(boxes, "conf", None) is not None else None
+        for k, (xyxy, cls_id, tid) in enumerate(zip(boxes.xyxy.tolist(), boxes.cls.tolist(),
+                                                    boxes.id.tolist())):
             vtype = self.s.classes.get(int(cls_id))
             x1, y1, x2, y2 = map(int, xyxy)
+            tid = int(tid) + self.id_offset
+            if self.traj is not None:
+                self.traj.add(getattr(self, "_frame_idx", 0), t, tid,
+                              vtype or OTHER_CLASSES.get(int(cls_id), "other"),
+                              confs[k] if confs else 0.0, x1, y1, x2, y2)
             if vtype is None:
                 other = OTHER_CLASSES.get(int(cls_id))
                 if other and self.s.detect_people_animals:
@@ -630,6 +656,25 @@ class TrafficAnalyzer:
                 self.occupied_frames += 1
                 break
         return now
+
+    def _check_camera(self, frame, t):
+        """Detect a moved / shaken camera: compare the view with the first frame."""
+        g = cv2.cvtColor(cv2.resize(frame, (320, int(320 * self.h / max(1, self.w)))),
+                         cv2.COLOR_BGR2GRAY).astype(np.float32)
+        if self._ref_gray is None:
+            self._ref_gray = g
+            return
+        try:
+            (dx, dy), resp = cv2.phaseCorrelate(self._ref_gray, g)
+        except Exception:
+            return
+        shift = (dx * dx + dy * dy) ** 0.5 * self.w / 320
+        if shift > 0.03 * self.w and resp > 0.05:
+            if not self.camera_moves or t - self.camera_moves[-1][0] > 10:
+                self.camera_moves.append((round(t, 1), round(shift, 1)))
+                self._events.append(("alert", t, f"Camera moved by ~{shift:.0f} px - counting "
+                                                  "lines and calibration may be off after this."))
+            self._ref_gray = g
 
     def _setup_calibration(self):
         from .calibration import homography

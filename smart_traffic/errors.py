@@ -160,9 +160,15 @@ def show_error(error_text, details="", parent=None, fatal=False):
               f"Technical details:\n{details or error_text}")
     report_path = save_report(report) if fatal else None
 
-    bg, card, text, sub, amber, red, border = ("#0d0f13", "#181c23", "#eceef2", "#a6aebb",
-                                               "#f5b301", "#ef5a52", "#2a303b")
+    bg, card, text, sub, amber, red, border = ("#1e1e1e", "#2c2c2e", "#f5f5f7", "#a1a1a6",
+                                               "#0a84ff", "#ff453a", "#3d3d40")
     font = "Segoe UI" if os.name == "nt" else "DejaVu Sans"
+    try:
+        import tkinter.font as tkfont
+        if "Inter" in tkfont.families():
+            font = "Inter"
+    except Exception:
+        pass
     mono = "Consolas" if os.name == "nt" else "DejaVu Sans Mono"
 
     own_root = parent is None
@@ -215,7 +221,7 @@ def show_error(error_text, details="", parent=None, fatal=False):
     link("Latest version", RELEASES_URL)
 
     details_frame = tk.Frame(win, bg=bg)
-    txt = tk.Text(details_frame, height=8, bg="#13161c", fg=sub, font=(mono, 9), wrap="word",
+    txt = tk.Text(details_frame, height=8, bg="#18181a", fg=sub, font=(mono, 9), wrap="word",
                   relief="flat", highlightthickness=1, highlightbackground=border)
     txt.insert("1.0", report)
     txt.configure(state="disabled")
@@ -252,9 +258,9 @@ def show_error(error_text, details="", parent=None, fatal=False):
     def button(label, cmd, primary=False):
         b = tk.Button(btns, text=label, command=cmd, relief="flat", cursor="hand2",
                       font=(font, 10, "bold" if primary else "normal"), padx=12, pady=6,
-                      bg=amber if primary else "#20252e", fg="#17130a" if primary else text,
-                      activebackground="#ffc62e" if primary else "#2b313c",
-                      activeforeground="#17130a" if primary else text, bd=0)
+                      bg=amber if primary else "#3a3a3c", fg="#ffffff" if primary else text,
+                      activebackground="#409cff" if primary else "#48484a",
+                      activeforeground="#ffffff" if primary else text, bd=0)
         return b
     tbtn = button("Show technical details", toggle)
     tbtn.pack(side="left")

@@ -1,7 +1,5 @@
 """The app's pages: Analyze, Results, Settings, Feedback, About (+ benchmark dialog)."""
 
-import csv
-import json
 import os
 import threading
 import time
@@ -19,7 +17,7 @@ from ..config import (DEFAULT_PCU, MODEL_SIZES, VEHICLE_CLASSES, Settings, app_d
                       resource_path)
 from ..sources import describe_source
 from . import theme as T
-from .widgets import (Card, DataTable, ImageView, Kpi, Pill, Row, danger_button,
+from .widgets import (Card, ImageView, Kpi, Pill, Row, danger_button,
                       ghost_button, primary_button)
 
 VIDEO_TYPES = [("Video files", "*.mp4 *.avi *.mov *.mkv *.m4v *.wmv *.webm"),
@@ -277,6 +275,29 @@ class AnalyzePage(Page):
         self.app.set_setting("processing", v)
         self.refresh_controls()
 
+    def _unfinished_run(self):
+        """Checkpoint of a crashed run of the same video file, if any."""
+        if self.mode.get() != "Video file" or not self.source or not os.path.isfile(str(self.source)):
+            return None
+        from ..trajectories import unfinished
+        base = os.path.splitext(os.path.basename(self.source))[0]
+        roots = {os.path.dirname(os.path.abspath(self.source))}
+        if self.app.settings.output_dir:
+            roots.add(self.app.settings.output_dir)
+        cands = []
+        for r in roots:
+            try:
+                for d in os.listdir(r):
+                    if d.startswith(f"results_{base}_"):
+                        ck = unfinished(os.path.join(r, d))
+                        if ck and os.path.abspath(ck.get("source", "")) == os.path.abspath(self.source) \
+                                and ck.get("last_frame", 0) > 30:
+                            ck["_folder"] = os.path.join(r, d)
+                            cands.append(ck)
+            except OSError:
+                pass
+        return max(cands, key=lambda c: c.get("updated", 0)) if cands else None
+
     def calibrate(self):
         frame = self.latest.frame if (self.latest is not None and self.busy) else self.preview
         if frame is None and self.latest is not None:
@@ -531,8 +552,21 @@ class AnalyzePage(Page):
         if not settings.classes:
             self.app.toast("Select at least one vehicle type in Settings.", "warning")
             return
+        out_dir = None
+        ck = self._unfinished_run()
+        if ck is not None:
+            from tkinter import messagebox
+            mins = ck["last_frame"] / max(1.0, ck["fps"]) / 60
+            if messagebox.askyesno("Resume analysis?",
+                                   f"An earlier analysis of this video stopped at "
+                                   f"{int(mins)}:{int(mins % 1 * 60):02d} (crash or power cut).\n\n"
+                                   "Continue from there? Choose No to start again.", parent=self.app):
+                settings._resume_frame = ck["last_frame"]
+                settings._resume_id_offset = int(ck.get("max_id", 0)) + 100000
+                out_dir = ck["_folder"]
         try:
-            self.analyzer = TrafficAnalyzer(self.source, settings, warn=self._warn)
+            self.analyzer = TrafficAnalyzer(self.source, settings, output_dir=out_dir,
+                                            warn=self._warn)
         except Exception as e:
             from ..errors import show_error
             show_error(str(e), traceback.format_exc(), parent=self.app)
@@ -685,427 +719,6 @@ class AnalyzePage(Page):
 
 
 # =============================================================== RESULTS ====
-class ResultsPage(Page):
-    def __init__(self, master, app):
-        super().__init__(master, app, "Results")
-        self.folder = None
-        self.summary = None
-        self.sub = ctk.CTkLabel(self.head, text="Run an analysis, or open a previous one.",
-                                font=T.font(13), text_color=T.SUB)
-        self.sub.pack(side="left", padx=14, pady=(8, 0))
-        btns = ctk.CTkFrame(self.head, fg_color="transparent")
-        btns.pack(side="right")
-        self.b_video = primary_button(btns, "▶  Check your result video", self.play_video,
-                                      width=210, state="disabled")
-        self.b_report = ghost_button(btns, "Full report", lambda: self._open("report.html"),
-                                     width=100, state="disabled")
-        self.b_copy = ghost_button(btns, "Copy summary", self.copy_summary, width=110,
-                                   state="disabled")
-        self.b_folder = ghost_button(btns, "Folder", lambda: self._open(""), width=70,
-                                     state="disabled")
-        self.recent_res = ctk.CTkOptionMenu(btns, values=["Open previous..."], width=150,
-                                            height=34, command=self._pick_result, font=T.font(12))
-        self.recent_res.set("Open previous...")
-        for b in (self.recent_res, self.b_folder, self.b_copy, self.b_report, self.b_video):
-            b.pack(side="right", padx=(8, 0))
-
-        # banner shown after a run: result video + try sending the JSON to the cloud
-        self.banner = ctk.CTkFrame(self, fg_color="transparent")
-        self.banner.grid_columnconfigure((0, 1), weight=1, uniform="b")
-        vb = ctk.CTkFrame(self.banner, fg_color="#1c2230", corner_radius=12, border_width=1,
-                          border_color=T.BORDER)
-        vb.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        ctk.CTkLabel(vb, text="🎬  Your result video is ready", font=T.font(14, "bold"),
-                     anchor="w").pack(fill="x", padx=16, pady=(12, 0))
-        ctk.CTkLabel(vb, text="Watch every vehicle with its ID, speed and direction - right here, "
-                              "no need to open folders.", font=T.font(12), text_color=T.SUB,
-                     anchor="w", justify="left", wraplength=480).pack(fill="x", padx=16)
-        primary_button(vb, "▶  Check your result video", self.play_video, width=220,
-                       height=34).pack(anchor="w", padx=16, pady=(8, 12))
-        self.json_card = ctk.CTkFrame(self.banner, fg_color="#1d2417", corner_radius=12,
-                                      border_width=1, border_color="#3a5a2a")
-        self.json_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-        top = ctk.CTkFrame(self.json_card, fg_color="transparent")
-        top.pack(fill="x", padx=16, pady=(12, 0))
-        Pill(top, "NEW", color=T.GREEN, bg="#12301f").pack(side="left")
-        ctk.CTkLabel(top, text="Try our new feature!", font=T.font(14, "bold")).pack(
-            side="left", padx=8)
-        ctk.CTkLabel(self.json_card, text="Send this run's JSON (structured data - counts, "
-                                          "speeds, alerts) to the cloud server now for testing, "
-                                          "and watch it arrive on the server dashboard.",
-                     font=T.font(12), text_color=T.SUB, anchor="w", justify="left",
-                     wraplength=480).pack(fill="x", padx=16)
-        jrow = ctk.CTkFrame(self.json_card, fg_color="transparent")
-        jrow.pack(fill="x", padx=16, pady=(8, 12))
-        self.json_btn = primary_button(jrow, "☁  Send JSON to cloud", self.send_json, width=190,
-                                       height=34)
-        self.json_btn.pack(side="left")
-        self.json_lbl = ctk.CTkLabel(jrow, text="", font=T.font(11), text_color=T.SUB)
-        self.json_lbl.pack(side="left", padx=10)
-        self.json_state = None
-
-        kpis = ctk.CTkFrame(self, fg_color="transparent")
-        kpis.pack(fill="x", padx=28)
-        for i in range(6):
-            kpis.grid_columnconfigure(i, weight=1, uniform="r")
-        self.los = ctk.CTkFrame(kpis, fg_color=T.CARD, corner_radius=12)
-        self.los.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        ctk.CTkLabel(self.los, text="LEVEL OF SERVICE", font=T.font(10, "bold"),
-                     text_color=T.MUTED, anchor="w").pack(fill="x", padx=14, pady=(10, 0))
-        row = ctk.CTkFrame(self.los, fg_color="transparent")
-        row.pack(fill="x", padx=14, pady=(2, 10))
-        self.los_badge = ctk.CTkLabel(row, text="–", width=44, height=44, corner_radius=10,
-                                      fg_color=T.CARD_HI, font=T.font(24, "bold"))
-        self.los_badge.pack(side="left")
-        self.los_text = ctk.CTkLabel(row, text="", font=T.font(11), text_color=T.SUB,
-                                     justify="left", anchor="w", wraplength=120)
-        self.los_text.pack(side="left", padx=8)
-        self.k = {}
-        for i, (key, title) in enumerate([("count", "Vehicles counted"), ("flow", "Flow"),
-                                          ("pcu", "Flow (PCU)"), ("speed", "Space-mean speed"),
-                                          ("alerts", "Alerts")], start=1):
-            k = Kpi(kpis, title, color=T.RED if key == "alerts" else None)
-            k.grid(row=0, column=i, sticky="nsew", padx=6 if i < 5 else (6, 0))
-            self.k[key] = k
-
-        self.tabs = ctk.CTkTabview(self, fg_color=T.CARD, corner_radius=14,
-                                   segmented_button_selected_color=T.AMBER_DIM,
-                                   segmented_button_selected_hover_color="#4a3b0d",
-                                   segmented_button_fg_color=T.PANEL,
-                                   segmented_button_unselected_color=T.PANEL)
-        self.tabs.pack(fill="both", expand=True, padx=28, pady=(12, 18))
-        for name in ("Overview", "Traffic study", "Vehicles", "Alerts", "Heatmap", "Edge data",
-                     "Edge vs Cloud"):
-            self.tabs.add(name)
-        self.chart = ImageView(self.tabs.tab("Overview"), "Charts appear here.", bg=T.CARD)
-        self.chart.pack(fill="both", expand=True)
-        self.heat = ImageView(self.tabs.tab("Heatmap"), "Heatmap appears here.", bg=T.CARD)
-        self.heat.pack(fill="both", expand=True)
-
-        st = self.tabs.tab("Traffic study")
-        st.grid_columnconfigure(1, weight=1)
-        st.grid_rowconfigure(0, weight=1)
-        self.study = DataTable(st)
-        self.study.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
-        self.counts = DataTable(st)
-        self.counts.grid(row=0, column=1, sticky="nsew")
-        self.notes = ctk.CTkLabel(st, text="", font=T.font(11), text_color=T.MUTED,
-                                  justify="left", anchor="w", wraplength=1000)
-        self.notes.grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
-
-        self.vehicles = DataTable(self.tabs.tab("Vehicles"))
-        self.vehicles.pack(fill="both", expand=True)
-        self.alerts = DataTable(self.tabs.tab("Alerts"))
-        self.alerts.pack(fill="both", expand=True)
-
-        ed = self.tabs.tab("Edge data")
-        ctk.CTkLabel(ed, text="What this edge camera would send to the cloud: small JSON "
-                              "messages instead of video.", font=T.font(12), text_color=T.SUB,
-                     anchor="w").pack(fill="x", pady=(2, 6))
-        self.edge_info = ctk.CTkLabel(ed, text="", font=T.font(13, "bold"), anchor="w")
-        self.edge_info.pack(fill="x")
-        self.edge_box = ctk.CTkTextbox(ed, font=T.font(11, mono=True), wrap="none")
-        self.edge_box.pack(fill="both", expand=True, pady=(8, 0))
-        erow = ctk.CTkFrame(ed, fg_color="transparent")
-        erow.pack(fill="x", pady=(8, 0))
-        ghost_button(erow, "☁  Send this JSON to the cloud server", self.send_json,
-                     width=260).pack(side="left")
-        ghost_button(erow, "Open server dashboard ↗",
-                     lambda: webbrowser.open(self.app.settings.server_url() + "/"),
-                     width=180).pack(side="left", padx=8)
-
-        ec = self.tabs.tab("Edge vs Cloud")
-        ec.grid_columnconfigure(0, weight=1)
-        ec.grid_rowconfigure(2, weight=1)
-        self.ec_info = ctk.CTkLabel(ec, text="", font=T.font(12), text_color=T.SUB, anchor="w",
-                                    justify="left", wraplength=1100)
-        self.ec_info.grid(row=0, column=0, sticky="ew", pady=(2, 6))
-        self.ec_table = DataTable(ec)
-        self.ec_table.auto_height = True
-        self.ec_table.grid(row=1, column=0, sticky="ew")
-        self.ec_chart = ImageView(ec, "", bg=T.CARD)
-        self.ec_chart.grid(row=2, column=0, sticky="nsew", pady=(8, 0))
-        ghost_button(ec, "⇄  Run a new Edge vs Cloud comparison",
-                     lambda: self.app.show_page("cloud_lab"), width=260).grid(row=3, column=0,
-                                                                         sticky="w", pady=(8, 0))
-        self.after(800, self._tick)
-
-    def choose_folder(self):
-        folder = filedialog.askdirectory(title="Open a results_... folder")
-        if folder:
-            self.load(folder)
-
-    def _recent_list(self):
-        from ..config import load_json
-        return [f for f in (load_json("recent_results.json", []) or []) if os.path.isdir(f)]
-
-    def refresh_recent(self):
-        items = self._recent_list()[:10]
-        self._recent_map = {f"{os.path.basename(f)[:40]}": f for f in items}
-        self.recent_res.configure(values=list(self._recent_map) + ["Browse..."])
-        self.recent_res.set("Open previous...")
-
-    def _pick_result(self, label):
-        self.recent_res.set("Open previous...")
-        if label == "Browse...":
-            self.choose_folder()
-        elif label in getattr(self, "_recent_map", {}):
-            self.load(self._recent_map[label])
-
-    def play_video(self):
-        path = os.path.join(self.folder or "", "annotated_video.mp4")
-        if not self.folder or not os.path.exists(path):
-            self.app.toast("This result has no saved video (turn on 'Save annotated video' in "
-                           "Settings).", "warning")
-            return
-        from .player import VideoPlayer
-        VideoPlayer(self.app, path)
-
-    def copy_summary(self):
-        s = self.summary or {}
-        ts = s.get("traffic_study", {})
-        lines = [f"Smart Traffic Monitor - {s.get('road_name') or s.get('source', '')}",
-                 f"Analysed: {s.get('video_duration_s', 0)} s  ({s.get('created', '')})",
-                 f"Vehicles counted: {ts.get('volume_counted', 0)}  |  Flow: "
-                 f"{ts.get('flow_vph', 0):,.0f} veh/h  |  {ts.get('pcu_per_hour', 0):,.0f} PCU/h",
-                 f"V/C: {ts.get('vc_ratio', 0)}  |  Level of Service: {ts.get('los', '-')} "
-                 f"({ts.get('los_meaning', '')})",
-                 f"Space-mean speed: {ts.get('space_mean_speed_kmh', 0)} km/h",
-                 f"Processed on: {s.get('processing', {}).get('mode', 'Edge')}"]
-        for t, d in (s.get("by_type") or {}).items():
-            lines.append(f"  {t}: {d['total']} (avg {d['avg_speed_kmh']} km/h)")
-        self.app.clipboard_clear()
-        self.app.clipboard_append("\n".join(lines))
-        self.app.toast("Summary copied - paste it into your report or chat.", "success")
-
-    def show_banner(self, fresh=True):
-        has_video = self.folder and os.path.exists(os.path.join(self.folder, "annotated_video.mp4"))
-        mode = (self.summary or {}).get("processing", {}).get("mode", "Edge")
-        if fresh and (has_video or mode != "Cloud"):
-            self.banner.pack(fill="x", padx=28, pady=(0, 10), after=self.head)
-            if mode == "Cloud":
-                self.json_card.grid_remove()
-            else:
-                self.json_card.grid()
-                self.json_lbl.configure(text="")
-                self.json_btn.configure(state="normal", text="☁  Send JSON to cloud")
-        else:
-            self.banner.pack_forget()
-
-    def send_json(self):
-        path = os.path.join(self.folder or "", "edge_payloads.jsonl")
-        if not self.folder or not os.path.exists(path):
-            self.app.toast("This result has no JSON messages.", "warning")
-            return
-        self.json_btn.configure(state="disabled", text="Connecting...")
-        self.json_lbl.configure(text="Starting the cloud server...")
-        s = self.app.settings
-
-        def go(ok, err=None):
-            if not ok:
-                self.json_btn.configure(state="normal", text="☁  Send JSON to cloud")
-                self.json_lbl.configure(text="Cloud server not available")
-                self.app.toast(f"Cloud server not available: {err}", "error")
-                return
-            webbrowser.open(s.server_url() + "/")
-            self.json_btn.configure(text="Sending...")
-
-            def work():
-                from ..cloud_client import send_json_lines
-                try:
-                    n, b = send_json_lines(s.server_url(), path, s.cloud_api_key.strip(),
-                                           progress=lambda i, t: setattr(self, "json_state",
-                                                                         ("prog", i, t)))
-                    self.json_state = ("done", n, b)
-                except Exception as e:
-                    self.json_state = ("err", str(e))
-            threading.Thread(target=work, daemon=True).start()
-        self.app.pages["cloud"].ensure_server(go)
-
-    def _tick(self):
-        st, self.json_state = self.json_state, None
-        if st:
-            if st[0] == "prog":
-                self.json_lbl.configure(text=f"Sending message {st[1]} of {st[2]}...")
-            elif st[0] == "done":
-                self.json_btn.configure(state="normal", text="☁  Send again")
-                m = "message" if st[1] == 1 else "messages"
-                self.json_lbl.configure(text=f"✓ {st[1]} {m} · {st[2]:,} bytes delivered")
-                self.app.toast(f"{st[1]} JSON {m} ({st[2]:,} bytes) delivered to the cloud. "
-                               "Check the server dashboard.", "success")
-            else:
-                self.json_btn.configure(state="normal", text="☁  Send JSON to cloud")
-                self.json_lbl.configure(text="Failed")
-                self.app.toast(f"Sending failed: {st[1]}", "error")
-        self.after(300, self._tick)
-
-    def _fill_compare(self, folder, s):
-        cmp_ = s.get("comparison")
-        if cmp_ is None:
-            try:
-                with open(os.path.join(folder, "edge_vs_cloud.json"), encoding="utf-8") as f:
-                    cmp_ = json.load(f)
-            except Exception:
-                cmp_ = None
-        if cmp_:
-            from ..cloud_compare import table_rows
-            self.ec_info.configure(text=f"Measured comparison on the first {cmp_.get('seconds')} s "
-                                        f"of {cmp_.get('video')} - same video, AI on this device vs "
-                                        "AI in the cloud.")
-            self.ec_table.set(["Measured", "Edge", "Cloud"], table_rows(cmp_),
-                              widths={"Measured": 260, "Edge": 260, "Cloud": 300})
-            img = cv2.imread(os.path.join(folder, "edge_vs_cloud.png"))
-            self.ec_chart.show(img) if img is not None else self.ec_chart.clear()
-            return
-        p = s.get("processing") or {"mode": "Edge"}
-        mode = p.get("mode", "Edge")
-        rows = [("Processed on", mode), ("Frames processed", str(p.get("frames", s.get("frames_processed", 0)))),
-                ("Time per frame", f"{p.get('ms_per_frame', 0):.0f} ms"),
-                ("Frames per second", f"{p.get('proc_fps', 0):.1f}")]
-        if mode == "Cloud":
-            rows += [("  of which network", f"{p.get('avg_network_ms', 0):.0f} ms"),
-                     ("  of which AI on the server", f"{p.get('avg_server_ms', 0):.0f} ms"),
-                     ("Slowest 5% of frames", f"{p.get('p95_roundtrip_ms', 0):.0f} ms"),
-                     ("Frames lost on the way", f"{p.get('frames_lost', 0)} ({p.get('lost_pct', 0)} %)"),
-                     ("Uploaded", f"{p.get('upload_mb', 0)} MB  ({p.get('avg_frame_kb', 0)} KB per frame)"),
-                     ("Server", f"{p.get('server', '')}  ({p.get('server_device', '')})")]
-        else:
-            ec = s.get("edge_cloud", {})
-            rows += [("Data that would leave the camera", f"{ec.get('bytes', 0):,} bytes of JSON"),
-                     ("JSON messages", str(ec.get("messages", 0))),
-                     ("Delivered to a cloud server", str(ec.get("delivered", 0)))]
-        self.ec_info.configure(text="This run only. Run a comparison to measure Edge and Cloud "
-                                    "side by side on the same video.")
-        self.ec_table.set(["", "This run"], rows, widths={"": 260, "This run": 420})
-        self.ec_chart.clear()
-
-    def _open(self, name):
-        if self.folder and not open_path(os.path.join(self.folder, name) if name else self.folder):
-            self.app.toast(f"{name or 'Folder'} not found.", "warning")
-
-    def load(self, folder):
-        path = os.path.join(folder, "summary.json")
-        try:
-            with open(path, encoding="utf-8") as f:
-                s = json.load(f)
-        except Exception:
-            self.app.toast("That folder has no summary.json - choose a results_... folder.",
-                           "error")
-            return
-        self.folder, self.summary = folder, s
-        from ..config import load_json, save_json
-        rec = [folder] + [f for f in (load_json("recent_results.json", []) or []) if f != folder]
-        save_json("recent_results.json", rec[:15])
-        self.refresh_recent()
-        self.show_banner(fresh=False)
-        ts = s.get("traffic_study", {})
-        title = s.get("road_name") or s.get("source", "")
-        self.sub.configure(text=f"{title}  ·  {s.get('video_duration_s', 0)} s analysed  ·  "
-                                f"{s.get('created', '')}")
-        for b in (self.b_report, self.b_video, self.b_folder, self.b_copy):
-            b.configure(state="normal")
-        grade = ts.get("los", "–")
-        self.los_badge.configure(text=grade, fg_color=T.LOS_COLORS.get(grade, T.CARD_HI),
-                                 text_color="#ffffff")
-        self.los_text.configure(text=f"{ts.get('los_meaning', '')}\nV/C {ts.get('vc_ratio', 0)}")
-        self.k["count"].set(str(ts.get("volume_counted", 0)),
-                            f"{s.get('total_vehicles', 0)} tracked")
-        self.k["flow"].set(f"{ts.get('flow_vph', 0):,.0f}", "veh/h")
-        self.k["pcu"].set(f"{ts.get('pcu_per_hour', 0):,.0f}", "PCU/h")
-        self.k["speed"].set(f"{ts.get('space_mean_speed_kmh', 0)}", "km/h (est.)")
-        al = s.get("alerts", {})
-        self.k["alerts"].set(str(al.get("overspeed", 0) + al.get("wrong_way", 0)),
-                             f"{al.get('overspeed', 0)} speed · {al.get('wrong_way', 0)} wrong way")
-
-        img = cv2.imread(os.path.join(folder, "report.png"))
-        self.chart.show(img) if img is not None else self.chart.clear()
-        img = cv2.imread(os.path.join(folder, "heatmap.png"))
-        self.heat.show(img) if img is not None else self.heat.clear()
-        self._fill_study(ts)
-        self._fill_csv(self.vehicles, os.path.join(folder, "vehicles.csv"), alert_col=9,
-                       widths={"vehicle_id": 80, "type": 100, "alerts": 160})
-        self._fill_csv(self.alerts, os.path.join(folder, "alerts.csv"))
-        self._fill_edge(folder, s)
-        self._fill_compare(folder, s)
-        self.tabs.set("Overview")
-
-    def on_show(self):
-        self.refresh_recent()
-
-    def _fill_study(self, ts):
-        if not ts:
-            return
-        fd, bd = ts["flow_vph_by_direction"], ts["volume_by_direction"]
-        rows = [
-            ("Vehicles counted", f"{ts['volume_counted']}  (F {bd['Forward']} / B {bd['Backward']})"),
-            ("Flow rate q", f"{ts['flow_vph']:,.0f} veh/h"),
-            ("  Forward / Backward", f"{fd['Forward']:,.0f} / {fd['Backward']:,.0f} veh/h"),
-            ("Flow in PCU", f"{ts['pcu_per_hour']:,.0f} PCU/h"),
-            ("Capacity", f"{ts['capacity_pcu_h']:,} PCU/h"),
-            ("V/C ratio", f"{ts['vc_ratio']:.2f}"),
-            ("Level of Service", f"{ts['los']}  ({ts['los_meaning']})"),
-            ("Time-mean speed", f"{ts['time_mean_speed_kmh']} km/h"),
-            ("Space-mean speed", f"{ts['space_mean_speed_kmh']} km/h"),
-            ("Density k = q / vs", f"{ts['density_veh_per_km']} veh/km"),
-            ("Peak flow rate", f"{ts['peak_flow_rate_vph']:,} veh/h"),
-            ("Heavy vehicles", f"{ts['heavy_vehicle_pct']} %"),
-            ("Two-wheelers", f"{ts['two_wheeler_pct']} %"),
-        ]
-        self.study.set(["Measure", "Value"], rows, widths={"Measure": 170, "Value": 280})
-        types = sorted({k.split("|")[0] for r in ts["intervals"] for k in r["counts"]})
-        short = {"motorcycle": "moto", "bicycle": "bike"}
-        cols = ["Interval"] + [f"{short.get(t, t)} {d[0]}" for d in ("Forward", "Backward")
-                               for t in types] + ["Total", "PCU"]
-        data = []
-        for r in ts["intervals"]:
-            data.append([f"{clock(r['start_s'])}–{clock(r['end_s'])}"] +
-                        [r["counts"].get(f"{t}|{d}", 0) for d in ("Forward", "Backward")
-                         for t in types] + [r["total"], r["pcu"]])
-        self.counts.set(cols, data, widths={c: 70 for c in cols} | {"Interval": 120})
-        self.notes.configure(text="   ".join(ts.get("notes", [])))
-
-    def _fill_csv(self, table, path, alert_col=None, widths=None):
-        try:
-            with open(path, encoding="utf-8") as f:
-                rows = list(csv.reader(f))
-        except Exception:
-            rows = []
-        nice = {"vehicle_id": "ID", "type": "Type", "direction": "Direction",
-                "avg_speed_kmh": "Avg km/h", "top_speed_kmh": "Top km/h",
-                "first_seen_s": "First seen (s)", "last_seen_s": "Last seen (s)",
-                "time_on_screen_s": "On screen (s)", "crossed_line": "Crossed",
-                "alerts": "Alerts", "time_s": "Time (s)", "alert": "Alert",
-                "speed_kmh": "Speed km/h"}
-        if rows:
-            head = [nice.get(h, h) for h in rows[0]]
-            table.set(head, rows[1:], widths={nice.get(k, k): v for k, v in (widths or {}).items()},
-                      alert_col=alert_col)
-
-    def _fill_edge(self, folder, s):
-        ec = s.get("edge_cloud", {})
-        video = os.path.join(folder, "annotated_video.mp4")
-        vsize = os.path.getsize(video) if os.path.exists(video) else 0
-        n = ec.get("messages", 0)
-        info = f"{n} message{'s' if n != 1 else ''}  ·  {ec.get('bytes', 0):,} bytes in total"
-        if vsize:
-            info += f"   vs   {vsize / 1e6:,.1f} MB of video  (≈{vsize / max(ec.get('bytes', 1), 1):,.0f}× less data)"
-        self.edge_info.configure(text=info)
-        self.edge_box.configure(state="normal")
-        self.edge_box.delete("1.0", "end")
-        path = os.path.join(folder, "edge_payloads.jsonl")
-        try:
-            with open(path, encoding="utf-8") as f:
-                for i, line in enumerate(f):
-                    if i >= 25:
-                        self.edge_box.insert("end", "...\n")
-                        break
-                    self.edge_box.insert("end", json.dumps(json.loads(line), indent=2) + "\n\n")
-        except Exception:
-            self.edge_box.insert("end", "No edge messages in this result.")
-        self.edge_box.configure(state="disabled")
-
-
-# ============================================================== SETTINGS ====
 class SettingsPage(Page):
     def __init__(self, master, app):
         super().__init__(master, app, "Settings", "Saved automatically")
@@ -1565,25 +1178,17 @@ class FeedbackPage(Page):
 
 # ================================================================= ABOUT ====
 ROADMAP = [
-    ("Available", "Vehicle detection & tracking in videos, laptop cameras and CCTV (Hikvision, "
-                  "Dahua, CP Plus, Tapo, Reolink, EZVIZ and more)"),
-    ("Available", "Speed, direction, line counting, overspeed, wrong-way and animal-on-road alerts"),
-    ("Available", "Pedestrians and animals, vehicle colours and a live congestion level"),
-    ("Available", "Camera calibration: measured speeds, headways and travel time in real metres"),
-    ("Available", "Traffic study: flow, PCU/h, V/C, Level of Service, PHF, 85th percentile speed, "
-                  "headways, occupancy, density and a printable report"),
-    ("Available", "NVIDIA and AMD graphics cards (DirectML), Intel GPU / NPU (OpenVINO), "
-                  "YOLOv8 and YOLO11 models"),
-    ("Available", "Edge, Cloud and Hybrid processing with a built-in or free online server"),
-    ("Next - v1.1", "Intersections: turning movement counts and diagram, lane-wise volume, queue "
-                    "length, intersection delay and signal timing advice"),
-    ("Next - v1.2", "Safety and environment: near-miss conflict analysis, pedestrian crossing "
-                    "times, trajectory heatmaps, emission estimates, growth forecasting"),
-    ("Next - v1.3", "Several CCTV cameras at once with combined statistics, and export to the "
-                    "SUMO traffic simulator"),
-    ("Planned", "Number plates, helmet detection and Pakistani vehicle types "
-                "(rickshaw, qingqi) with a local dataset"),
+    ("Available", "Vehicle detection and tracking from videos, laptop cameras and CCTV"),
+    ("Available", "Traffic study: flow, PCU, V/C, LOS, PHF, 85th percentile speed, headways, occupancy"),
+    ("Available", "Virtual recount: move counting lines and recalculate without running the AI again"),
+    ("Available", "Turning movement counts and diagrams, queues, spillback and signal timing analysis"),
+    ("Available", "Pedestrian crossing studies, congestion heatmaps and before/after comparison"),
+    ("Available", "Confidence scores, manual verification, camera-movement detection and resume after a crash"),
+    ("Available", "Editable Word engineering report with methods, assumptions and recommendations"),
+    ("Next", "Rickshaw and qingqi detection trained on Pakistani road footage"),
+    ("Next", "Several CCTV cameras at once and export to the SUMO traffic simulator"),
 ]
+
 
 
 
@@ -1721,91 +1326,6 @@ class AboutPage(Page):
 
 
 # ============================================================= BENCHMARK ====
-class BenchmarkWindow(ctk.CTkToplevel):
-    def __init__(self, app):
-        super().__init__(app)
-        self.app = app
-        self.title("Edge vs Cloud benchmark")
-        self.geometry("1000x700")
-        self.transient(app)
-        self.result = None
-        self.progress_val = None
-        ctk.CTkLabel(self, text="Edge vs Cloud benchmark", font=T.font(20, "bold"),
-                     anchor="w").pack(fill="x", padx=24, pady=(20, 2))
-        ctk.CTkLabel(self, text="Processes the first 150 frames twice: on the device (edge) "
-                                "and through a simulated cloud link with 0.15 s upload delay, "
-                                "10% packet loss and a 30-frame outage.",
-                     font=T.font(12), text_color=T.SUB, anchor="w", justify="left",
-                     wraplength=940).pack(fill="x", padx=24)
-        row = ctk.CTkFrame(self, fg_color="transparent")
-        row.pack(fill="x", padx=24, pady=12)
-        self.run_btn = primary_button(row, "Run benchmark", self.run, width=150)
-        self.run_btn.pack(side="left")
-        self.bar = ctk.CTkProgressBar(row, width=300)
-        self.bar.set(0)
-        self.bar.pack(side="left", padx=14)
-        self.lbl = ctk.CTkLabel(row, text="", font=T.font(12), text_color=T.SUB)
-        self.lbl.pack(side="left")
-        self.table = DataTable(self)
-        self.table.pack(fill="x", padx=24)
-        self.table.configure(height=230)
-        self.chart = ImageView(self, "", bg=T.BG)
-        self.chart.pack(fill="both", expand=True, padx=24, pady=12)
-        self.after(100, self._tick)
-
-    def run(self):
-        page = self.app.pages["analyze"]
-        src = page.source
-        if src is None or "://" in str(src) or str(src).isdigit():
-            self.app.toast("Load a video file on the Analyze page first.", "warning")
-            return
-        if page.busy:
-            self.app.toast("Wait for the current analysis to finish.", "warning")
-            return
-        self.run_btn.configure(state="disabled")
-        out = os.path.join(os.path.dirname(os.path.abspath(src)), "benchmark_results")
-
-        def work():
-            from ..edge_cloud import compare
-            try:
-                self.result = compare(src, out, progress=lambda m, n, t:
-                                      setattr(self, "progress_val", (m, n, t)))
-            except Exception as e:
-                self.app.post(("error", str(e), traceback.format_exc()))
-                self.result = False
-        threading.Thread(target=work, daemon=True).start()
-
-    def _tick(self):
-        if not self.winfo_exists():
-            return
-        if self.progress_val:
-            m, n, t = self.progress_val
-            self.bar.set(((0 if m == "Edge" else 1) + n / max(t, 1)) / 2)
-            self.lbl.configure(text=f"{m} mode  ·  frame {n}/{t}")
-        if self.result:
-            r, self.result = self.result, None
-            self.progress_val = None
-            e, c = r["edge"], r["cloud"]
-            rows = [("Time per frame", f"{e['avg_time_ms']:.0f} ms", f"{c['avg_time_ms']:.0f} ms"),
-                    ("Data per frame", f"{e['avg_kb']:.2f} KB", f"{c['avg_kb']:,.1f} KB"),
-                    ("Frames missed", f"{e['missed_pct']:.1f} %", f"{c['missed_pct']:.1f} %"),
-                    ("Data per month (100 cameras)", f"{e['gb_month']:,.0f} GB",
-                     f"{c['gb_month']:,.0f} GB"),
-                    ("Cost per month", f"${e['cost_month']:,.2f}", f"${c['cost_month']:,.2f}"),
-                    ("Privacy", "Counts only", "Full video")]
-            self.table.set(["Metric", "Edge", "Cloud"], rows,
-                           widths={"Metric": 260, "Edge": 200, "Cloud": 200})
-            self.chart.show(cv2.imread(r["chart"]))
-            self.bar.set(1)
-            self.lbl.configure(text="Done")
-            self.run_btn.configure(state="normal")
-        elif self.result is False:
-            self.result = None
-            self.run_btn.configure(state="normal")
-        self.after(100, self._tick)
-
-
-# ================================================================ UPDATE ====
 class UpdateWindow(ctk.CTkToplevel):
     """Shows a new version and installs it: small patch (restart) or full installer."""
 

@@ -1,6 +1,5 @@
 """v1.0 screens: CCTV setup, camera calibration, How to, Results, Cloud, and the locked Extras."""
 
-import hashlib
 import json
 import os
 import threading
@@ -416,9 +415,11 @@ class CalibrationDialog(ctk.CTkToplevel):
         except Exception as e:
             self.app.toast(f"Can't use these points: {e}", "error")
             return
+        from ..calibration import quality
+        score, grade, issues = quality(cal, w, h)
         self.app.set_setting("calibration", cal)
-        self.app.toast("Calibration saved - speeds, headways and travel time are now measured "
-                       "in real metres.", "success")
+        self.app.toast(f"Calibration saved - quality {grade} ({score}/100). " + " ".join(issues),
+                       "success" if score >= 80 else "warning", )
         self.app.pages["analyze"].refresh_controls()
         self.destroy()
 
@@ -472,6 +473,21 @@ HOWTO = [
         "Use 'Top-down view' to check: lane lines should look straight and parallel.",
         "After calibrating, speeds, headways and travel time are measured in real metres.",
         "Recalibrate if the camera moves or you use a different video.",
+    ]),
+    ("sparkle", "Studies: recount, intersections, signals", [
+        "Open Studies and pick a result. The road picture appears on the left.",
+        "Counting line: click 2 points across the road. Move or add lines any time - "
+        "Recalculate recounts in seconds without running the AI again.",
+        "Approach zone: click the corners of each road arm, name it (North, Airport Road) and "
+        "press Finish zone. Two or more zones give turning movement counts and a diagram.",
+        "Stop line: click 2 points, then click inside its approach zone - this gives queue "
+        "length and spillback.",
+        "Signal: enter lanes and saturation flow, then Analyse signal (Webster cycle, delay, LOS).",
+        "Crosswalk: draw the crossing area for pedestrian crossing times and near-pass events.",
+        "Verify: check unsure vehicles and relabel rickshaws and qingqis.",
+        "Compare: pick an older result of the same road for a before/after table.",
+        "Create Word report: an editable engineering report with tables, diagrams, methods, "
+        "assumptions and recommendations.",
     ]),
     ("chart", "Understanding the results", [
         "Flow: vehicles per hour. PCU/h: flow with buses/trucks counted as more than one car.",
@@ -670,8 +686,20 @@ class SimpleResultsPage(ctk.CTkFrame):
         VideoPlayer(self.app, path)
 
     def copy_summary(self):
-        self.app.pages["results_detail"].summary = self.summary
-        self.app.pages["results_detail"].copy_summary()
+        s = self.summary or {}
+        ts = s.get("traffic_study", {})
+        lines = [f"Smart Traffic Monitor - {s.get('road_name') or s.get('source', '')}",
+                 f"Analysed: {s.get('video_duration_s', 0)} s  ({s.get('created', '')})",
+                 f"Vehicles counted: {ts.get('volume_counted', 0)}  |  Flow: "
+                 f"{ts.get('flow_vph', 0):,.0f} veh/h  |  {ts.get('pcu_per_hour', 0):,.0f} PCU/h",
+                 f"V/C: {ts.get('vc_ratio', 0)}  |  LOS {ts.get('los', '-')}  |  PHF {ts.get('phf', '-')}",
+                 f"Speed: mean {ts.get('time_mean_speed_kmh', 0)} km/h, 85th percentile "
+                 f"{ts.get('speed_85th_kmh', 0)} km/h"]
+        for t, d in (s.get("by_type") or {}).items():
+            lines.append(f"  {t}: {d['total']} (avg {d['avg_speed_kmh']} km/h)")
+        self.app.clipboard_clear()
+        self.app.clipboard_append("\n".join(lines))
+        self.app.toast("Summary copied.", "success")
 
     def load(self, folder):
         try:
@@ -686,7 +714,7 @@ class SimpleResultsPage(ctk.CTkFrame):
         save_json("recent_results.json", rec[:15])
         self.refresh_recent()
         try:
-            self.app.pages["results_detail"].load(folder)
+            self.app.pages["studies"].load(folder)
         except Exception:
             pass
         self.empty.pack_forget()
@@ -947,116 +975,3 @@ class CloudConnectPage(ctk.CTkFrame):
         except Exception:
             pass
         self.after(800, self._tick)
-
-
-# =============================================================== EXTRAS ==
-_PIN_HASH = "9af15b336e6a9619928537df30b2e6a2376569fcf9d7e773eccede65606529a0"
-
-
-class ExtrasPage(ctk.CTkFrame):
-    """Developer area for the project work (Edge vs Cloud lab etc.), behind a PIN."""
-
-    TABS = {"cloud_lab": "Edge vs Cloud lab", "learn": "Edge vs Cloud explained",
-            "results_detail": "Detailed results"}
-
-    def __init__(self, master, app):
-        super().__init__(master, fg_color="transparent")
-        self.app = app
-        self.unlocked = False
-        # -- lock screen --
-        self.lock = ctk.CTkFrame(self, fg_color="transparent")
-        self.lock.place(relx=0.5, rely=0.45, anchor="center")
-        box = Card(self.lock, width=440)
-        box.pack()
-        ctk.CTkLabel(box, text="", image=icon("lock", 40, T.SUB)).pack(pady=(28, 8))
-        ctk.CTkLabel(box, text="Extras", font=T.font(22, "bold", display=True)).pack()
-        ctk.CTkLabel(box, text="This page is for developers and project work only. It has no "
-                               "use for normal users and will be removed in a later update.",
-                     font=T.font(12), text_color=T.SUB, wraplength=360, justify="center").pack(
-            padx=30, pady=(6, 16))
-        self.pin = ctk.CTkEntry(box, width=160, height=38, font=T.font(18), show="•",
-                                justify="center", placeholder_text="PIN")
-        self.pin.pack()
-        self.pin.bind("<Return>", lambda e: self.try_unlock())
-        self.msg = ctk.CTkLabel(box, text="", font=T.font(12), text_color=T.RED)
-        self.msg.pack(pady=(6, 0))
-        primary_button(box, "Unlock", self.try_unlock, width=160).pack(pady=(6, 28))
-
-        # -- unlocked --
-        self.area = ctk.CTkFrame(self, fg_color="transparent")
-        top = ctk.CTkFrame(self.area, fg_color="transparent")
-        top.pack(fill="x", padx=28, pady=(18, 0))
-        ctk.CTkLabel(top, text="Extras", font=T.font(26, "bold", display=True)).pack(side="left")
-        ctk.CTkLabel(top, text="Developer tools for the Edge vs Cloud project", font=T.font(13),
-                     text_color=T.SUB).pack(side="left", padx=14, pady=(8, 0))
-        ghost_button(top, "Lock", self.relock, width=80, image=icon("lock", 13),
-                     compound="left").pack(side="right")
-        self.tabs = ctk.CTkTabview(self.area, fg_color="transparent",
-                                   segmented_button_selected_color="#5a5a5e",
-                                   segmented_button_selected_hover_color="#636366",
-                                   segmented_button_fg_color="#1c1c1e",
-                                   segmented_button_unselected_color="#1c1c1e")
-        self.tabs.pack(fill="both", expand=True, padx=8, pady=(4, 8))
-        for name in list(self.TABS.values()) + ["Developer"]:
-            self.tabs.add(name)
-        self._dev(self.tabs.tab("Developer"))
-
-    def build_pages(self):
-        """Create the lab pages inside the tabs (called by the app)."""
-        from .cloud_pages import CloudPage, LearnPage
-        from .pages import ResultsPage
-        pages = {"cloud_lab": CloudPage(self.tabs.tab(self.TABS["cloud_lab"]), self.app),
-                 "learn": LearnPage(self.tabs.tab(self.TABS["learn"]), self.app),
-                 "results_detail": ResultsPage(self.tabs.tab(self.TABS["results_detail"]), self.app)}
-        for p in pages.values():
-            p.pack(fill="both", expand=True)
-        return pages
-
-    def _dev(self, tab):
-        from ..config import app_data_dir
-        c = Card(tab, "Developer", "Logs, saved files and test tools.")
-        c.pack(fill="x", padx=12, pady=12)
-        row = ctk.CTkFrame(c, fg_color="transparent")
-        row.pack(fill="x", padx=18, pady=(0, 16))
-        from .pages import open_path
-        ghost_button(row, "Open app data folder", lambda: open_path(app_data_dir()),
-                     width=180).pack(side="left", padx=(0, 8))
-        ghost_button(row, "Open server log", lambda: open_path(os.path.join(app_data_dir(),
-                                                                           "cloud_server.log")),
-                     width=150).pack(side="left", padx=8)
-        ghost_button(row, "Hardware info", self._hw, width=140).pack(side="left", padx=8)
-        self.hw_lbl = _label(c, "", 12, T.SUB, wrap=1000, padx=18, pady=(0, 16))
-
-    def _hw(self):
-        def work():
-            from .. import accel
-            txt = accel.hardware_summary() + "\nAvailable: " + ", ".join(accel.available())
-            self.app.post(("call", lambda: self.hw_lbl.configure(text=txt)))
-        self.hw_lbl.configure(text="Checking...")
-        threading.Thread(target=work, daemon=True).start()
-
-    def try_unlock(self):
-        if hashlib.sha256(self.pin.get().encode()).hexdigest() == _PIN_HASH:
-            self.unlocked = True
-            self.pin.delete(0, "end")
-            self.msg.configure(text="")
-            self.lock.place_forget()
-            self.area.pack(fill="both", expand=True)
-            self.app.nav["extras"].badge.configure(image=icon("unlock", 13, T.MUTED))
-        else:
-            self.msg.configure(text="Wrong PIN")
-            self.pin.delete(0, "end")
-
-    def relock(self):
-        self.unlocked = False
-        self.area.pack_forget()
-        self.lock.place(relx=0.5, rely=0.45, anchor="center")
-        self.app.nav["extras"].badge.configure(image=icon("lock", 13, T.MUTED))
-
-    def select(self, key):
-        if self.unlocked and key in self.TABS:
-            self.tabs.set(self.TABS[key])
-
-    def on_show(self):
-        if not self.unlocked:
-            self.after(100, self.pin.focus_set)

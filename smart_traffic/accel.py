@@ -155,6 +155,11 @@ def resolve(choice):
         best = best_saved()
         if best in ("NVIDIA", "GPU"):
             best = "NVIDIA GPU"
+        tested = {r[0] for r in (load_json("speed_test.json", {}) or {}).get("results", [])}
+        if best in ("CPU", "Intel GPU", "Intel NPU") and (
+                ("NVIDIA GPU" in available() and "NVIDIA GPU" not in tested) or
+                ("AMD GPU" in available() and "AMD GPU" not in tested)):
+            best = None          # old speed test from before graphics-card support: ignore it
         if best and best != "Auto" and best in available():
             choice = best
         elif "NVIDIA GPU" in available():

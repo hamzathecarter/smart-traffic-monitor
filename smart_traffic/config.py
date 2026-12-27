@@ -21,11 +21,14 @@ ANIMALS = {"cat", "dog", "horse", "sheep", "cow"}
 # Typical real-world size of each vehicle in metres.
 # Camera looking ALONG the road (traffic moves up/down): box width ~ vehicle width.
 # Camera looking ACROSS the road (traffic moves left/right): box width ~ vehicle length.
-REAL_WIDTH_M = {"bicycle": 0.6, "car": 1.8, "motorcycle": 0.8, "bus": 2.5, "truck": 2.4}
-REAL_LENGTH_M = {"bicycle": 1.7, "car": 4.5, "motorcycle": 2.0, "bus": 11.0, "truck": 8.0}
+REAL_WIDTH_M = {"bicycle": 0.6, "car": 1.8, "motorcycle": 0.8, "bus": 2.5, "truck": 2.4,
+                "rickshaw": 1.4, "qingqi": 1.3}
+REAL_LENGTH_M = {"bicycle": 1.7, "car": 4.5, "motorcycle": 2.0, "bus": 11.0, "truck": 8.0,
+                 "rickshaw": 2.6, "qingqi": 2.8}
 
 # Passenger Car Unit factors (typical values for mixed urban traffic in South Asia)
-DEFAULT_PCU = {"car": 1.0, "motorcycle": 0.5, "bicycle": 0.5, "bus": 3.0, "truck": 3.0}
+DEFAULT_PCU = {"car": 1.0, "motorcycle": 0.5, "bicycle": 0.5, "bus": 3.0, "truck": 3.0,
+               "rickshaw": 1.0, "qingqi": 1.0}
 
 # BGR colours used when drawing each vehicle type
 CLASS_COLORS = {

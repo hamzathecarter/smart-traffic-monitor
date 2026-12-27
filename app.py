@@ -48,8 +48,8 @@ def main():
     from smart_traffic.ui import theme as T
     from smart_traffic.ui.pages import (AboutPage, AnalyzePage, FeedbackPage,
                                         SettingsPage, UpdateWindow, open_path)
-    from smart_traffic.ui.v1_pages import (CloudConnectPage, ExtrasPage, HowToPage,
-                                           SimpleResultsPage)
+    from smart_traffic.ui.v1_pages import CloudConnectPage, HowToPage, SimpleResultsPage
+    from smart_traffic.ui.studies_page import StudiesPage
     from smart_traffic.ui.widgets import NavItem, SysMonitor, Toaster
     from smart_traffic.errors import show_error
 
@@ -87,10 +87,9 @@ def main():
             self.pages["settings"] = SettingsPage(self.content, self)
             self.pages["feedback"] = FeedbackPage(self.content, self)
             self.pages["about"] = AboutPage(self.content, self)
-            self.pages["extras"] = ExtrasPage(self.content, self)
+            self.pages["studies"] = StudiesPage(self.content, self)
             for p in list(self.pages.values()):
                 p.grid(row=0, column=0, sticky="nsew")
-            self.pages.update(self.pages["extras"].build_pages())   # lab pages inside Extras
             self.toaster = Toaster(self)
             self.show_page("analyze")
             self._bind_keys()
@@ -155,12 +154,12 @@ def main():
                 item.pack(fill="x", padx=10, pady=1, side=side)
                 self.nav[key] = item
 
-            add("extras", "sparkle", "Extras", badge="lock")
             ctk.CTkFrame(rail, height=1, fg_color=T.SEPARATOR).pack(fill="x", padx=18, pady=8)
             ctk.CTkLabel(rail, text="Traffic", font=T.font(11, "medium"), text_color=T.MUTED,
                          anchor="w").pack(fill="x", padx=22, pady=(2, 2))
             for key, ic, label in [("analyze", "home", "Home"), ("howto", "book", "How to"),
-                                   ("results", "chart", "Results"), ("cloud", "cloud", "Cloud")]:
+                                   ("results", "chart", "Results"), ("studies", "sparkle", "Studies"),
+                                   ("cloud", "cloud", "Cloud")]:
                 add(key, ic, label)
             bottom = ctk.CTkFrame(rail, fg_color="transparent")
             bottom.pack(side="bottom", fill="x", pady=(0, 12))
@@ -192,11 +191,6 @@ def main():
                 self.sysmon = None
 
         def show_page(self, key):
-            if key in ExtrasPage.TABS:                 # lab pages live inside Extras
-                self.show_page("extras")
-                self.pages["extras"].select(key)
-                self.pages[key].on_show()
-                return
             for k, item in self.nav.items():
                 item.set_selected(k == key)
             page = self.pages[key]
@@ -215,8 +209,8 @@ def main():
             self.bind("<Escape>", lambda e: self.pages["analyze"].stop())
             self.bind("<space>", lambda e: None if typing() else
                       self.pages["analyze"].toggle_pause())
-            for i, k in enumerate(["analyze", "howto", "results", "cloud", "settings",
-                                   "feedback", "about"], 1):
+            for i, k in enumerate(["analyze", "howto", "results", "studies", "cloud",
+                                   "settings", "feedback"], 1):
                 self.bind(f"<Control-Key-{i}>", lambda e, k=k: self.show_page(k))
 
         # -- services used by pages --
@@ -260,10 +254,6 @@ def main():
             self.recent = self.recent[:8]
             save_json("recent.json", self.recent)
 
-        def open_benchmark(self):
-            self.show_page("cloud_lab")
-
-        # -- loop --
         def _tick(self):
             try:
                 while self._queue:
@@ -277,7 +267,6 @@ def main():
                         res = msg[1]
                         self.pages["analyze"].finished(res)
                         self.pages["results"].load(res.output_dir)
-                        self.pages["results_detail"].show_banner(fresh=True)
                         self.status(f"Saved to {res.output_dir}")
                         n = res.summary["traffic_study"]["volume_counted"]
                         pa = res.summary.get("people_animals") or {}

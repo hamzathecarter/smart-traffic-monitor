@@ -65,3 +65,47 @@ def draw(frame, cal, color=(255, 132, 10)):
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7 * k + 0.2, (255, 255, 255), max(1, int(2 * k)),
                     cv2.LINE_AA)
     return frame
+
+
+def quality(cal, w, h):
+    """Calibration quality check -> (score 0-100, grade, [issues]).
+    Checks: area covered, very thin/skewed shapes, plausible real size, and how much the
+    metre scale changes across the area (perspective strength)."""
+    issues = []
+    if not valid(cal):
+        return 0, "None", ["Not calibrated."]
+    pts = np.float32([[x * w, y * h] for x, y in cal["points"]])
+    if not cv2.isContourConvex(pts.reshape(-1, 1, 2)):
+        return 0, "Invalid", ["The 4 points cross over - click them in order."]
+    score = 100
+    area = cv2.contourArea(pts) / (w * h)
+    if area < 0.03:
+        score -= 35
+        issues.append("The rectangle covers under 3% of the picture - pick a bigger area for "
+                      "more accurate speeds.")
+    elif area < 0.08:
+        score -= 15
+        issues.append("Small calibration area - a larger rectangle gives better accuracy.")
+    W, L = float(cal["width_m"]), float(cal["length_m"])
+    if not (2.5 <= W <= 40) or not (2 <= L <= 200):
+        score -= 25
+        issues.append(f"Unusual real size ({W} x {L} m) - check the numbers.")
+    near = np.linalg.norm(pts[1] - pts[0])
+    far = np.linalg.norm(pts[2] - pts[3])
+    if far > near * 1.15:
+        score -= 30
+        issues.append("The far side looks longer than the near side - points 3 and 4 may be "
+                      "swapped or the order is wrong.")
+    ratio = near / max(far, 1)
+    if ratio > 6:
+        score -= 15
+        issues.append("Very strong perspective: far-away speeds will be less accurate.")
+    H, _ = homography(dict(cal, enabled=True), w, h)
+    m = cv2.perspectiveTransform(pts.reshape(-1, 1, 2), H).reshape(-1, 2)
+    err = float(np.abs(m - np.float32([[0, 0], [W, 0], [W, L], [0, L]])).max())
+    if err > 0.05:
+        score -= 20
+        issues.append("The transform does not fit the points well.")
+    score = max(0, score)
+    grade = "Good" if score >= 80 else "Fair" if score >= 55 else "Poor"
+    return score, grade, issues or ["Looks good."]

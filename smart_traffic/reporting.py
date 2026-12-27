@@ -38,7 +38,7 @@ def save_all(an, summary):
         ("count_sheet_csv", lambda: save_count_sheet(summary, f"{out}/traffic_count.csv")),
         ("summary_json", lambda: save_summary(summary, f"{out}/summary.json")),
         ("report_png", lambda: save_report(an, vehicles, summary, f"{out}/report.png")),
-        ("heatmap_png", lambda: save_heatmap(an, f"{out}/heatmap.png")),
+        ("heatmap_png", lambda: save_heatmap(an, f"{out}/heatmap.jpg")),
     ]
     for key, fn in steps:            # one failing file never blocks the others
         try:
@@ -187,7 +187,13 @@ def save_heatmap(an, path):
     mask = (heat_u8 > 20)[..., None]
     blended = cv2.addWeighted(an.background, 0.5, colored, 0.5, 0)
     out = np.where(mask, blended, (an.background * 0.65).astype(np.uint8))
-    cv2.imwrite(path, out)
+    cv2.imwrite(path, out, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    bg = an.background
+    k = 1280 / max(bg.shape[:2])
+    if k < 1:
+        bg = cv2.resize(bg, (int(bg.shape[1] * k), int(bg.shape[0] * k)), interpolation=cv2.INTER_AREA)
+    cv2.imwrite(os.path.join(os.path.dirname(path), "background.jpg"), an.background,
+                [cv2.IMWRITE_JPEG_QUALITY, 90])
     return path
 
 

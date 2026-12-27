@@ -281,7 +281,7 @@ class DataTable(ctk.CTkFrame):
         self.tree.configure(columns=columns)
         for i, c in enumerate(columns):
             self.tree.heading(c, text=c, command=lambda c=c: self._sort_by(c))
-            w = (widths or {}).get(c, 110)
+            w = (widths or {}).get(c, max(80, 9 * len(str(c)) + 34))
             self.tree.column(c, width=w, minwidth=60, anchor="w" if i == 0 else "center",
                              stretch=True)
         self._rows = rows
